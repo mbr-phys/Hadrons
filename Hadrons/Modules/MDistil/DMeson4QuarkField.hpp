@@ -442,13 +442,49 @@ void TDMeson4QuarkField<FImpl>::execute(void)
     std::vector<ColourMatrixField> MTph(nTD*nPD*g12s.size(), ColourMatrixField(gridLD));
     std::vector<ComplexField>      wph(nTD*nPD*g12s.size(),  ComplexField(gridLD));
 
-    // results of the current tH: rank-local partial sums, reduced over the slice before writing
+    // results of the current tH: rank-local partial sums, reduced over the slice
     const size_t blockSize = static_cast<size_t>(nDil)*nDil;
     std::vector<ComplexD>                Sbuf(nBlocks*blockSize), Rbuf(nBlocks*blockSize);
-    std::vector<HADRONS_DISTIL_IO_TYPE>  ioBuf(blockSize);
     std::vector<char>                    blockDone(nBlocks);
     const int nProcT  = gridHD->ProcessorGrid()[Tdir];
     const int myProcT = gridHD->ThisProcessorCoor()[Tdir];
+
+    // reduced results are kept on the slice boss and written once all tH are done, so that
+    // the temporal partitions never wait for each other inside the tH loop
+    struct StoredBlock
+    {
+        unsigned int                        b;
+        int                                 tH;
+        std::vector<HADRONS_DISTIL_IO_TYPE> S, R;
+    };
+    std::vector<StoredBlock> storedBlocks;
+
+    // batched inner products on the K-pi side, in column-major (BLAS) notation:
+    //   A_{x,d1} = vector3[d1](x), B_{x,d2} = chi[d2](x), C_{d1,d2} = (A^dag B)_{d1,d2}
+    // x runs over all local site, spin and colour components; the field memory is copied
+    // as is, which is fine since all fields share the same layout
+    typedef typename FermionField::scalar_type   BlasScalar;
+    typedef typename FermionField::scalar_object BlasSite;
+    const int64_t blasK = gridLD->lSites()*static_cast<int64_t>(sizeof(BlasSite)/sizeof(BlasScalar));
+    deviceVector<BlasScalar>   blasA(blasK*nDil), blasB(2*blasK*nDil), blasC(2*blockSize);
+    deviceVector<BlasScalar *> blasAd(2), blasBd(2), blasCd(2);
+    BlasScalar *blasAh  = &blasA[0];
+    BlasScalar *blasBSh = &blasB[0], *blasBRh = &blasB[blasK*nDil];
+    BlasScalar *blasCSh = &blasC[0], *blasCRh = &blasC[blockSize];
+    // batch entry 0: singlet, batch entry 1: rearranged
+    acceleratorPut(blasAd[0], blasAh);
+    acceleratorPut(blasAd[1], blasAh);
+    acceleratorPut(blasBd[0], blasBSh);
+    acceleratorPut(blasBd[1], blasBRh);
+    acceleratorPut(blasCd[0], blasCSh);
+    acceleratorPut(blasCd[1], blasCRh);
+    std::vector<BlasScalar> hostC(2*blockSize);
+    GridBLAS BLAS;
+    auto packField = [&](const FermionField &field, BlasScalar *dst)
+    {
+        autoView(field_v, field, AcceleratorRead);
+        acceleratorCopyDeviceToDevice((void *)&field_v[0], (void *)dst, sizeof(BlasSite)*gridLD->lSites());
+    };
 
     unsigned int charmReads = 0, lightReads = 0, skippedTH = 0;
 
@@ -560,6 +596,10 @@ void TDMeson4QuarkField<FImpl>::execute(void)
                 lightReads++;
 
                 startTimer("computation D-4quark");
+                for (int id1 = 0; id1 < nDil; id1++)
+                {
+                    packField(lightSlices[id1], blasAh + id1*blasK);
+                }
                 for (unsigned int g34i = 0; g34i < g34s.size(); g34i++)
                 {
                     Gamma g34(g34s[g34i]);
@@ -588,12 +628,27 @@ void TDMeson4QuarkField<FImpl>::execute(void)
                                 for (int id2 = 0; id2 < nDil; id2++)
                                 {
                                     chiS = wph[di]*workSlices[id2];
+                                    packField(chiS, blasBSh + id2*blasK);
                                     chiR = MTph[di]*workSlices[id2];
-                                    for (int id1 = 0; id1 < nDil; id1++)
-                                    {
-                                        S[id1*nDil + id2] = rankInnerProduct(lightSlices[id1], chiS);
-                                        R[id1*nDil + id2] = rankInnerProduct(lightSlices[id1], chiR);
-                                    }
+                                    packField(chiR, blasBRh + id2*blasK);
+                                }
+                                BLAS.gemmBatched(GridBLAS_OP_C, GridBLAS_OP_N,
+                                                 nDil, nDil, static_cast<int>(blasK),
+                                                 BlasScalar(1.0),
+                                                 blasAd,
+                                                 blasBd,
+                                                 BlasScalar(0.0),
+                                                 blasCd);
+                                BLAS.synchronise();
+                                acceleratorCopyFromDevice((void *)blasCSh, (void *)hostC.data(), 2*blockSize*sizeof(BlasScalar));
+                                // C is column-major, S and R are row-major (id1,id2)
+                                for (int id1 = 0; id1 < nDil; id1++)
+                                for (int id2 = 0; id2 < nDil; id2++)
+                                {
+                                    const BlasScalar &cS = hostC[id1 + id2*nDil];
+                                    const BlasScalar &cR = hostC[blockSize + id1 + id2*nDil];
+                                    S[id1*nDil + id2] = ComplexD(cS.real(), cS.imag());
+                                    R[id1*nDil + id2] = ComplexD(cR.real(), cR.imag());
                                 }
                                 blockDone[b] = 1;
                             }
@@ -615,13 +670,9 @@ void TDMeson4QuarkField<FImpl>::execute(void)
                 }
             }
             stopTimer("slice reduction");
-        }
 
-        // serial write: one writer per temporal partition, partitions in turn
-        startTimer("serial write I/O");
-        for (int iProcT = 0; iProcT < nProcT; iProcT++)
-        {
-            if ((iProcT == myProcT) && gridLD->IsBoss())
+            // keep the reduced blocks for the final write
+            if (gridLD->IsBoss())
             {
                 for (unsigned int b = 0; b < nBlocks; b++)
                 {
@@ -629,28 +680,45 @@ void TDMeson4QuarkField<FImpl>::execute(void)
                     {
                         continue;
                     }
-                    const unsigned int tKpi = tKpis[b % nTKpi];
-                    const std::string dataset_name = std::to_string(tKpi)+"-"+std::to_string(tKpi);
+                    StoredBlock blk;
+                    blk.b  = b;
+                    blk.tH = tH;
+                    blk.S.resize(blockSize);
+                    blk.R.resize(blockSize);
                     for (size_t k = 0; k < blockSize; k++)
                     {
-                        const ComplexD &z = Sbuf[b*blockSize + k];
-                        ioBuf[k] = HADRONS_DISTIL_IO_TYPE(z.real(), z.imag());
+                        const ComplexD &zS = Sbuf[b*blockSize + k];
+                        const ComplexD &zR = Rbuf[b*blockSize + k];
+                        blk.S[k] = HADRONS_DISTIL_IO_TYPE(zS.real(), zS.imag());
+                        blk.R[k] = HADRONS_DISTIL_IO_TYPE(zR.real(), zR.imag());
                     }
-                    matrix_ioS[b].saveBlock(ioBuf.data(), 0, 0, nDil, nDil, std::to_string(tH), dataset_name, nDil);
-                    for (size_t k = 0; k < blockSize; k++)
-                    {
-                        const ComplexD &z = Rbuf[b*blockSize + k];
-                        ioBuf[k] = HADRONS_DISTIL_IO_TYPE(z.real(), z.imag());
-                    }
-                    matrix_ioR[b].saveBlock(ioBuf.data(), 0, 0, nDil, nDil, std::to_string(tH), dataset_name, nDil);
+                    storedBlocks.push_back(std::move(blk));
                 }
             }
-            gridHD->Barrier();
         }
-        stopTimer("serial write I/O");
     }
     LOG(Message) << "Perambulator I/O summary on this temporal partition: charm reads = " << charmReads
                  << ", light reads = " << lightReads << ", skipped tH = " << skippedTH << std::endl;
+
+    // serial write: one writer per temporal partition, partitions in turn
+    startTimer("serial write I/O");
+    for (int iProcT = 0; iProcT < nProcT; iProcT++)
+    {
+        if ((iProcT == myProcT) && gridLD->IsBoss())
+        {
+            LOG(Message) << "Writing " << storedBlocks.size() << " blocks from temporal partition " << myProcT << std::endl;
+            for (auto &blk : storedBlocks)
+            {
+                const unsigned int tKpi = tKpis[blk.b % nTKpi];
+                const std::string dataset_name = std::to_string(tKpi)+"-"+std::to_string(tKpi);
+                matrix_ioS[blk.b].saveBlock(blk.S.data(), 0, 0, nDil, nDil, std::to_string(blk.tH), dataset_name, nDil);
+                matrix_ioR[blk.b].saveBlock(blk.R.data(), 0, 0, nDil, nDil, std::to_string(blk.tH), dataset_name, nDil);
+            }
+        }
+        gridHD->Barrier();
+    }
+    storedBlocks.clear();
+    stopTimer("serial write I/O");
 }
 
 END_MODULE_NAMESPACE
