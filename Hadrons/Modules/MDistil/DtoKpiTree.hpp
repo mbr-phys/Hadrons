@@ -132,23 +132,23 @@ void TDtoKpiTree<FImpl>::setup(void)
     
     envTmp   (FermionField,      "fermion3dtmp3" ,1, gridLD);
     envTmp   (PropagatorField,   "prop3dtmp"     ,1, gridLD);
-    envTmp   (ColourMatrixField, "MKpiPhi"       ,1, gridLD);
-    envTmp   (ColourMatrixField, "MDPhi"         ,1, gridLD);
     envTmp   (ComplexField,      "MColour"       ,1, gridLD);
-    //envTmpLat(ComplexField,      "ph");
-    //envTmp   (ComplexField,      "ph3d"          ,1, gridLD);
-    envTmpLat(ComplexField,      "coor");
 
     auto &dilNoise = envGet(DistillationNoise<FImpl>, par().noisePol);
     int nDL = dilNoise.dilutionSize(DistillationNoise<FImpl>::Index::l);        
     int nDS = dilNoise.dilutionSize(DistillationNoise<FImpl>::Index::s);     
+    int nDil = nDL * nDS;
 
-    Grid::Coordinate coor  = gridHD->GlobalDimensions();
-    coor[Tdir] = nDL * nDS;
-    Grid::GridCartesian * gridDD = new GridCartesian(coor, gridLD->_simd_layout, gridLD->_processors, *gridHD);
+    envTmp(std::vector<FermionField>, "charmSlices", 1, nDil, gridLD);
+    envTmp(std::vector<FermionField>, "lightSlices", 1, nDil, gridLD);
+    envTmp(std::vector<FermionField>, "psiSlices",   1, nDil, gridLD);
 
-    envTmp(FermionField,    "fermionDDtmp_light" ,1, gridDD);
-    envTmp(FermionField,    "fermionDDtmp_charm" ,1, gridDD);
+    if (par().readRaw3DField == 0)
+    {
+        GridCartesian * gridDD = getDilutionGrid(gridHD, gridLD, nDil);
+
+        envTmp(FermionField,    "fermionDDtmp" ,1, gridDD);
+    }
 
     envCreate(HadronsSerializable, getName()+"_singlet", 1, 0);
     envCreate(HadronsSerializable, getName()+"_rearranged", 1, 0);
@@ -346,13 +346,20 @@ void TDtoKpiTree<FImpl>::execute(void)
         for (unsigned int tKpii = 0; tKpii < tKpis.size(); tKpii++)
         {
             unsigned int tKpi = tKpis[tKpii];
-            unsigned int size = (tKpi-tD <= nT/2) ? ((tKpi - tD + nT)%nT - 1) : ((tD - tKpi + nT)%nT - 1);
+            if (tKpi == tD)
+            {
+                HADRONS_ERROR(Range, "tKpi must differ from tD");
+            }
+            // number of timeslices strictly between tD and tKpi along the shorter direction
+            // (same convention as getTHIndex below)
+            const int tDMinusTKpi = (static_cast<int>(tD) - static_cast<int>(tKpi) + nT) % nT;
+            const int tKpiMinusTD = (static_cast<int>(tKpi) - static_cast<int>(tD) + nT) % nT;
+            unsigned int size = (tDMinusTKpi < tKpiMinusTD) ? (tDMinusTKpi - 1) : (tKpiMinusTD - 1);
             for (unsigned int i = 0; i < nMoms*gammas.size(); i++)
             {
                 unsigned int ridx = counter*nMoms*gammas.size() + i;
-                //LOG(Message) << "Resizing (counter,ridx) = (" << counter << "," << ridx << ")" << std::endl;
-                Sresults[ridx].corr.resize(size);
-                Rresults[ridx].corr.resize(size);
+                Sresults[ridx].corr.assign(size, Complex(0.0, 0.0));
+                Rresults[ridx].corr.assign(size, Complex(0.0, 0.0));
             }
             counter++;
         }
@@ -412,29 +419,12 @@ void TDtoKpiTree<FImpl>::execute(void)
     fillResultMetadata();
     
     // Temporary objects
-    envGetTmp(FermionField,       fermion3dtmp3);
-    envGetTmp(PropagatorField,    prop3dtmp);
-    envGetTmp(ColourMatrixField,  MKpiPhi);
-    envGetTmp(ColourMatrixField,  MDPhi);
-    envGetTmp(ComplexField,       MColour);
-
-    // momentum phase e^{ipx} for Hw
-    //Complex           i(0.0,1.0);
-    //std::vector<Real> p;
-    //p  = strToVec<Real>(par().momHw);
-    //envGetTmp(ComplexField, coor);
-    //envGetTmp(ComplexField, ph);
-    //envGetTmp(ComplexField, ph3d);
-    //ph = Zero();
-    //for(unsigned int mu = 0; mu < env().getNd(); mu++)
-    //{
-    //    LatticeCoordinate(coor, mu);
-    //    ph = ph + (p[mu]/env().getDim(mu))*coor;
-    //}
-    //ph = exp((Real)(2*M_PI)*i*ph);
-        
-    envGetTmp(FermionField,    fermionDDtmp_light);
-    envGetTmp(FermionField,    fermionDDtmp_charm);
+    envGetTmp(FermionField,              fermion3dtmp3);
+    envGetTmp(PropagatorField,           prop3dtmp);
+    envGetTmp(ComplexField,              MColour);
+    envGetTmp(std::vector<FermionField>, charmSlices);
+    envGetTmp(std::vector<FermionField>, lightSlices);
+    envGetTmp(std::vector<FermionField>, psiSlices);
 
     const int nDil = nDL * nDS;
     const bool readRaw3DField = (par().readRaw3DField != 0);
@@ -461,45 +451,22 @@ void TDtoKpiTree<FImpl>::execute(void)
         return static_cast<int>(sourceIt - rawTimeSources.begin());
     };
 
-    auto readConvertedDD = [&](FermionField &field, const std::string &stem, const unsigned int tSm,
+    auto readConvertedDD = [&](std::vector<FermionField> &slices, const std::string &stem, const unsigned int tSm,
                                const int tLoc)
     {
+        envGetTmp(FermionField, fermionDDtmp);
         std::string tFileName = stem;
         tFileName.append("_DD");
         tFileName.append("_tSm");
         tFileName.append(std::to_string(tSm));
         tFileName.append("_tLoc");
         tFileName.append(std::to_string(tLoc));
-        DistillationVectorsIo::readComponent(field, tFileName, 1, nDL, nDS, nDT, 0, vm().getTrajectory());
-    };
-
-    auto readRawDD = [&](FermionField &field, const std::string &stem, const unsigned int tSm,
-                         const int tLoc)
-    {
-        auto sourceIt = std::find(rawTimeSources.begin(), rawTimeSources.end(), static_cast<int>(tSm));
-        if(sourceIt == rawTimeSources.end())
-        {
-            HADRONS_ERROR(Io, "raw 3D field stem does not contain requested source time " + std::to_string(tSm));
+        DistillationVectorsIo::readComponent(fermionDDtmp, tFileName, 1, nDL, nDS, nDT, 0, vm().getTrajectory());
+        startTimer("ExtractSliceLocal");
+        for (int id = 0; id < nDil; ++id) {
+            ExtractSliceLocal(slices[id], fermionDDtmp, 0, id, Tdir);
         }
-        const int sourceOffset = sourceIt - rawTimeSources.begin();
-        const int skip = sourceOffset * nDL * nDS;
-        std::string filename = stem + "." + std::to_string(vm().getTrajectory()) + "/t" +
-                               std::to_string(tLoc) + "_pkg.bin";
-
-        field = Zero();
-        ScidacReader reader;
-        reader.open(filename);
-        for(int id = 0; id < nDL * nDS; id++)
-        {
-            std::array<unsigned int, 3> index = dilNoise.dilutionCoordinates(id);
-            const int dk = index[DistillationNoise<FImpl>::Index::l];
-            const int ds = index[DistillationNoise<FImpl>::Index::s];
-            const int dSolve = dilNoise.dilutionIndex(tSm, dk, ds);
-            DistillationVectorsIo::pkgComponentReader(reader, fermion3dtmp3, 1, nDL, nDS, nDT, dSolve,
-                                                      (id == 0) ? skip : 0);
-            InsertSliceLocal(fermion3dtmp3, field, 0, id, Tdir);
-        }
-        reader.close();
+        stopTimer("ExtractSliceLocal");
     };
     auto readRawDDSlices = [&](std::vector<FermionField> &slices, ScidacReader &reader,
                                const std::string &filename, int &currentSourceOffset,
@@ -541,19 +508,6 @@ void TDtoKpiTree<FImpl>::execute(void)
             }
         }
         currentSourceOffset = sourceOffset + 1;
-    };
-
-    auto readPhiDD = [&](FermionField &field, const std::string &stem, const unsigned int tSm,
-                         const int tLoc)
-    {
-        if(readRaw3DField)
-        {
-            readRawDD(field, stem, tSm, tLoc);
-        }
-        else
-        {
-            readConvertedDD(field, stem, tSm, tLoc);
-        }
     };
 
     std::map<std::string, DistilMesonFieldMatrix<ComplexD>> rhoPhiMatCache;
@@ -649,6 +603,119 @@ void TDtoKpiTree<FImpl>::execute(void)
         return false;
     };
 
+    // distinct gamma12 and gamma34 among the gamma pairs
+    std::vector<Gamma::Algebra> g12s, g34s;
+    std::vector<unsigned int>   g12Index, g34Index;
+    auto distinctIndex = [](std::vector<Gamma::Algebra> &list, const Gamma::Algebra g)
+    {
+        auto it = std::find(list.begin(), list.end(), g);
+        if (it == list.end())
+        {
+            list.push_back(g);
+            return static_cast<unsigned int>(list.size() - 1);
+        }
+        return static_cast<unsigned int>(it - list.begin());
+    };
+    for (auto &gp : gammas)
+    {
+        g12Index.push_back(distinctIndex(g12s, gp.first));
+        g34Index.push_back(distinctIndex(g34s, gp.second));
+    }
+    const unsigned int nG12 = g12s.size(), nG34 = g34s.size();
+
+    // The two colour matrices only depend on part of the labels, so they are computed once per
+    // (tD,tKpi,tH) and reused for all combinations:
+    //   MKpiPhi(Kmom1, g34)       = sum_{d1,d2} tr_s[ conj(phi_l[d1]) (g34 phi_l[d2]) ] RhoRho(Kmom1)(d2,d1)
+    //   MDPhi(dmom, Kmom2, g12)   = sum_{d1,d2} tr_s[ conj(phi_c[d2]) (g12 phi_l[d1]) ] MFmult(dmom,Kmom2)(d1,d2)
+    std::vector<std::string>                         kmom1List;
+    std::vector<std::pair<std::string, std::string>> dK2List;
+    for (auto &dmom : Dmoms)
+    {
+        for (auto &K : Kpimoms.at(dmom))
+        {
+            if (std::find(kmom1List.begin(), kmom1List.end(), K[0]) == kmom1List.end())
+            {
+                kmom1List.push_back(K[0]);
+            }
+            std::pair<std::string, std::string> dK2(dmom, K[1]);
+            if (std::find(dK2List.begin(), dK2List.end(), dK2) == dK2List.end())
+            {
+                dK2List.push_back(dK2);
+            }
+        }
+    }
+    auto kmom1Index = [&](const std::string &k)
+    {
+        return static_cast<unsigned int>(std::find(kmom1List.begin(), kmom1List.end(), k) - kmom1List.begin());
+    };
+    auto dK2Index = [&](const std::string &d, const std::string &k)
+    {
+        return static_cast<unsigned int>(std::find(dK2List.begin(), dK2List.end(), std::make_pair(d, k)) - dK2List.begin());
+    };
+    std::vector<ColourMatrixField> MKpiPhi(kmom1List.size()*nG34, ColourMatrixField(gridLD));
+    std::vector<ColourMatrixField> MDPhi(dK2List.size()*nG12,     ColourMatrixField(gridLD));
+    LOG(Message) << "Caching " << MKpiPhi.size() << " K-pi and " << MDPhi.size()
+                 << " D colour matrices per (tD,tKpi,tH)" << std::endl;
+
+    // psi[c] = sum_r phi_l[r] M(r,c) as one GEMM, in column-major (BLAS) notation:
+    //   A_{x,r} = phi_l[r](x), M_{r,c}, Psi_{x,c} = (A M)_{x,c}
+    // x runs over all local site, spin and colour components; the field memory is copied
+    // as is, which is fine since all fields share the same layout
+    typedef typename FermionField::scalar_type   BlasScalar;
+    typedef typename FermionField::scalar_object BlasSite;
+    const int64_t blasK = gridLD->lSites()*static_cast<int64_t>(sizeof(BlasSite)/sizeof(BlasScalar));
+    const size_t  blockSize = static_cast<size_t>(nDil)*nDil;
+    deviceVector<BlasScalar>   blasA(blasK*nDil), blasPsi(blasK*nDil), blasM(blockSize);
+    deviceVector<BlasScalar *> blasAd(1), blasMd(1), blasPsid(1);
+    BlasScalar *blasAh = &blasA[0], *blasPsih = &blasPsi[0], *blasMh = &blasM[0];
+    acceleratorPut(blasAd[0], blasAh);
+    acceleratorPut(blasMd[0], blasMh);
+    acceleratorPut(blasPsid[0], blasPsih);
+    std::vector<BlasScalar> hostM(blockSize);
+    GridBLAS BLAS;
+    auto packField = [&](const FermionField &field, BlasScalar *dst)
+    {
+        autoView(field_v, field, AcceleratorRead);
+        acceleratorCopyDeviceToDevice((void *)&field_v[0], (void *)dst, sizeof(BlasSite)*gridLD->lSites());
+    };
+    auto unpackField = [&](BlasScalar *src, FermionField &field)
+    {
+        autoView(field_v, field, AcceleratorWrite);
+        acceleratorCopyDeviceToDevice((void *)src, (void *)&field_v[0], sizeof(BlasSite)*gridLD->lSites());
+    };
+    auto computePsi = [&](const DistilMesonFieldMatrix<ComplexD> &M)
+    {
+        for (int c = 0; c < nDil; c++)
+        for (int r = 0; r < nDil; r++)
+        {
+            hostM[r + c*nDil] = BlasScalar(M(r,c).real(), M(r,c).imag());
+        }
+        acceleratorCopyToDevice((void *)hostM.data(), (void *)blasMh, blockSize*sizeof(BlasScalar));
+        BLAS.gemmBatched(GridBLAS_OP_N, GridBLAS_OP_N,
+                         static_cast<int>(blasK), nDil, nDil,
+                         BlasScalar(1.0),
+                         blasAd,
+                         blasMd,
+                         BlasScalar(0.0),
+                         blasPsid);
+        BLAS.synchronise();
+        for (int c = 0; c < nDil; c++)
+        {
+            unpackField(blasPsih + c*blasK, psiSlices[c]);
+        }
+    };
+    // res = sum_c tr_s[ outerProductC(a[c], g psi[c]) ], outerProductC(l, r) = conj(l)*r
+    auto colourContract = [&](ColourMatrixField &res, const std::vector<FermionField> &a, const Gamma &g)
+    {
+        res = Zero();
+        for (int c = 0; c < nDil; c++)
+        {
+            fermion3dtmp3 = g*psiSlices[c];
+            prop3dtmp = outerProductC(a[c], fermion3dtmp3);
+            res += traceSpin(prop3dtmp);
+        }
+    };
+
     unsigned int charmReads = 0;
     unsigned int lightReads = 0;
     unsigned int skippedTH  = 0;
@@ -659,23 +726,14 @@ void TDtoKpiTree<FImpl>::execute(void)
         tH = t + Ntfirst;
         ScidacReader charmReader;
         int charmSourceOffset = -1;
-        std::string charmFilename;
-        if (readRaw3DField)
-        {
-            charmFilename = par().vectorStemC + "." + std::to_string(vm().getTrajectory()) + "/t" +
-                            std::to_string(tH) + "_pkg.bin";
-            charmReader.open(charmFilename);
-            charmSourceOffset = 0;
-        }
+        const std::string charmFilename = par().vectorStemC + "." + std::to_string(vm().getTrajectory()) + "/t" +
+                                          std::to_string(tH) + "_pkg.bin";
+        const std::string lightFilename = par().vectorStemL + "." + std::to_string(vm().getTrajectory()) + "/t" +
+                                          std::to_string(tH) + "_pkg.bin";
 
         for (unsigned int tDi = 0; tDi < tDs.size(); tDi++)
         {
             unsigned int tD = tDs[tDi];
-
-            if(tD>=nT)
-            {
-                HADRONS_ERROR(Range, "tD must be smaller than nT");
-            }
 
             std::vector<TimeWork> work;
             for (unsigned int tKpii = 0; tKpii < tKpis.size(); tKpii++)
@@ -698,31 +756,16 @@ void TDtoKpiTree<FImpl>::execute(void)
             // read perambulator
             LOG(Message) << "Starting charm perambulator I/O for (tD,tH) = (" << tD << "," << tH << ")" << std::endl;
             startTimer("phi_c I/O");
-            std::vector<FermionField> charmSlices(nDil, FermionField(gridLD));
             if (readRaw3DField) {
                 readRawDDSlices(charmSlices, charmReader, charmFilename, charmSourceOffset, tD);
             } else {
-                envGetTmp(FermionField, fermionDDtmp_charm);
-                readPhiDD(fermionDDtmp_charm, par().vectorStemC, tD, tH);
-                startTimer("ExtractSliceLocal");
-                for (int id = 0; id < nDil; ++id) {
-                    ExtractSliceLocal(charmSlices[id], fermionDDtmp_charm, 0, id, Tdir);
-                }
-                stopTimer("ExtractSliceLocal");
+                readConvertedDD(charmSlices, par().vectorStemC, tD, tH);
             }
             stopTimer("phi_c I/O");
             charmReads++;
 
             ScidacReader lightReader;
             int lightSourceOffset = -1;
-            std::string lightFilename;
-            if (readRaw3DField)
-            {
-                lightFilename = par().vectorStemL + "." + std::to_string(vm().getTrajectory()) + "/t" +
-                                std::to_string(tH) + "_pkg.bin";
-                lightReader.open(lightFilename);
-                lightSourceOffset = 0;
-            }
 
             for (const auto &item : work)
             {
@@ -730,120 +773,90 @@ void TDtoKpiTree<FImpl>::execute(void)
                 const unsigned int tKpi = tKpis[tKpii];
                 const int tHi = item.tHi;
 
-                std::vector<TComplex> Sbuf, Rbuf;
-
                 // read perambulator
                 LOG(Message) << "Starting light perambulator I/O for (tKpi,tH) = (" << tKpi << "," << tH << ")" << std::endl;
                 startTimer("phi_l I/O");
-                std::vector<FermionField> lightSlices(nDil, FermionField(gridLD));
                 if (readRaw3DField) {
                     readRawDDSlices(lightSlices, lightReader, lightFilename, lightSourceOffset, tKpi);
                 } else {
-                    envGetTmp(FermionField, fermionDDtmp_light);
-                    readPhiDD(fermionDDtmp_light, par().vectorStemL, tKpi, tH);
-                    startTimer("ExtractSliceLocal");
-                    for (int id = 0; id < nDil; ++id) {
-                        ExtractSliceLocal(lightSlices[id], fermionDDtmp_light, 0, id, Tdir);
-                    }
-                    stopTimer("ExtractSliceLocal");
+                    readConvertedDD(lightSlices, par().vectorStemL, tKpi, tH);
                 }
                 stopTimer("phi_l I/O");
                 lightReads++;
 
+                startTimer("computation contractPhis Tree");
+                for (int id = 0; id < nDil; ++id)
+                {
+                    packField(lightSlices[id], blasAh + id*blasK);
+                }
+                //   contract 2xphi_l with Kpi(rho,rho)
+                for (unsigned int k1i = 0; k1i < kmom1List.size(); k1i++)
+                {
+                    computePsi(getRhoRhoDiagMat(RhoRhoGamma+"_p"+kmom1List[k1i], tKpi));
+                    for (unsigned int g34i = 0; g34i < nG34; g34i++)
+                    {
+                        colourContract(MKpiPhi[k1i*nG34 + g34i], lightSlices, Gamma(g34s[g34i]));
+                    }
+                }
+                // & contract phi_l, phi_c, DMesonMF
+                for (unsigned int pi = 0; pi < dK2List.size(); pi++)
+                {
+                    computePsi(getMFmult(dK2List[pi].first, dK2List[pi].second, tKpi, tD));
+                    for (unsigned int g12i = 0; g12i < nG12; g12i++)
+                    {
+                        colourContract(MDPhi[pi*nG12 + g12i], charmSlices, Gamma(g12s[g12i]));
+                    }
+                }
+                stopTimer("computation contractPhis Tree");
+
+                // rank-local sums, merged over all ranks at the end
+                startTimer("final contraction");
                 unsigned int rdx = tDi*tKpis.size() + tKpii;
                 unsigned int tdx = rdx*nMoms*gammas.size();
-                for (unsigned int ddx = 0; ddx < Dmoms.size(); ddx++) 
+                for (unsigned int ddx = 0; ddx < Dmoms.size(); ddx++)
                 {
-                    std::string dmom = Dmoms[ddx];
-                    std::vector<std::vector<std::string>> Kmoms = Kpimoms.at(dmom);
+                    const std::string &dmom = Dmoms[ddx];
+                    const auto &Kmoms = Kpimoms.at(dmom);
 
                     for (unsigned int kdx = 0; kdx < Kmoms.size(); kdx++)
                     {
-                        std::string Kmom1 = Kmoms[kdx][0], Kmom2 = Kmoms[kdx][1];
-
-                        const auto &RhoRhoMat = getRhoRhoDiagMat(RhoRhoGamma+"_p"+Kmom1, tKpi);
-                        const auto &MFmult = getMFmult(dmom, Kmom2, tKpi, tD);
+                        const unsigned int k1i = kmom1Index(Kmoms[kdx][0]);
+                        const unsigned int pi  = dK2Index(dmom, Kmoms[kdx][1]);
                         for (unsigned int sdx = 0; sdx < gammas.size(); sdx++)
                         {
-                            Gamma::Algebra gam12 = gammas[sdx].first, gam34 = gammas[sdx].second;
-                            Gamma g12(gam12), g34(gam34);
-                            std::vector<FermionField> g12LightSlices(nDil, FermionField(gridLD));
-                            std::vector<FermionField> g34LightSlices(nDil, FermionField(gridLD));
-                            startTimer("computation contractPhis Tree");
-                            for (int id = 0; id < nDil; ++id)
-                            {
-                                g12LightSlices[id] = g12 * lightSlices[id];
-                                g34LightSlices[id] = g34 * lightSlices[id];
-                            }
+                            const auto &MK = MKpiPhi[k1i*nG34 + g34Index[sdx]];
+                            const auto &MD = MDPhi[pi*nG12 + g12Index[sdx]];
 
-                            MKpiPhi = Zero();
-                            MDPhi   = Zero();
-                            MColour = Zero();
-                            //   contract 2xphi_l with Kpi(rho,rho)
-                            // & contract phi_l, phi_c, DMesonMF
-                            for (int id1 = 0; id1 < nDil; id1++)
-                            {
-                                for (int id2 = 0; id2 < nDil; id2++)
-                                {
-                                    // outerProduct(l, r) = l*conj(r); we want conj(l)*r 
-                                    prop3dtmp = outerProductC(lightSlices[id1], g34LightSlices[id2]);
-                                    // sum_{spin,d1,d2} (vector4[d1] * gamma34 * vector3[d2] * PMF[d2,d1]) 
-                                    MKpiPhi += traceSpin(prop3dtmp*RhoRhoMat(id2,id1));
+                            MColour = traceColour(MD)*traceColour(MK);
+                            Sresults[tdx].corr[tHi] = TensorRemove(rankSum(MColour));
 
-                                    prop3dtmp = outerProductC(charmSlices[id2], g12LightSlices[id1]);
-                                    // sum_{spin,d1,d2,d3} (DMeson[d3,d2] * vector1[d2] * gamma12 * vector2[d1] * PMF[d1,d3]) 
-                                    MDPhi += traceSpin(prop3dtmp*MFmult(id1,id2));
-                                }
-                            }
-                            stopTimer("computation contractPhis Tree");
-                            startTimer("final contraction singlet");
-                            MColour = traceColour(MDPhi)*traceColour(MKpiPhi);
-                            sliceSum(MColour, Sbuf, Tdir);
-
-                            LOG(Message) << "Updating Sresults for (tdx,tH) = (" << tdx << "," << tH << ")" << std::endl;
-                            Sresults[tdx].corr[tHi] = TensorRemove(Sbuf[0]);
-
-                            stopTimer("final contraction singlet");
-
-                            startTimer("final contraction rearranged");
-                            MColour = traceColour(MDPhi*MKpiPhi);
-                            sliceSum(MColour, Rbuf, Tdir);
-
-                            LOG(Message) << "Updating Rresults for (tdx,tH) = (" << tdx << "," << tH << ")" << std::endl;
-                            Rresults[tdx].corr[tHi] = TensorRemove(Rbuf[0]);
-
-                            stopTimer("final contraction rearranged");
+                            MColour = traceColour(MD*MK);
+                            Rresults[tdx].corr[tHi] = TensorRemove(rankSum(MColour));
 
                             tdx++;
                         }
                     }
                 }
+                stopTimer("final contraction");
             }
-            if (readRaw3DField)
+            if (lightSourceOffset >= 0)
             {
                 lightReader.close();
             }
         }
-        if (readRaw3DField)
+        if (charmSourceOffset >= 0)
         {
             charmReader.close();
         }
     }
     LOG(Message) << "Perambulator I/O summary on this temporal partition: charm reads = " << charmReads
                  << ", light reads = " << lightReads << ", skipped tH = " << skippedTH << std::endl;
+    // each rank holds the partial sums over its own sub-volume (zero for the other timeslices)
     auto mergeResultCorr = [&](std::vector<Result> &results)
     {
         startTimer("result time merge");
-        const bool sliceBoss = gridLD->IsBoss();
         for (auto &result : results)
         {
-            for (auto &corr : result.corr)
-            {
-                if (!sliceBoss)
-                {
-                    corr = Complex(0.0, 0.0);
-                }
-            }
             if (!result.corr.empty())
             {
                 gridHD->GlobalSumVector(result.corr.data(), static_cast<int>(result.corr.size()));

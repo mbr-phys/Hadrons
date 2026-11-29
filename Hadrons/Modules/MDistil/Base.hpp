@@ -16,6 +16,31 @@
 using namespace Grid;
 using namespace Hadrons;
 
+// grid with the time direction replaced by the nDil dilution components, used to read the
+// converted "_DD" perambulator files; created once per layout and kept for the whole run
+inline GridCartesian *getDilutionGrid(GridCartesian *gridHD, GridCartesian *gridLD, const int nDil)
+{
+    static std::map<std::vector<int>, std::unique_ptr<GridCartesian>> cache;
+
+    Coordinate coor = gridHD->GlobalDimensions();
+    coor[Tdir] = nDil;
+    std::vector<int> key;
+    for (int d = 0; d < coor.size(); d++)
+    {
+        key.push_back(coor[d]);
+        key.push_back(gridLD->_simd_layout[d]);
+        key.push_back(gridLD->_processors[d]);
+    }
+    auto it = cache.find(key);
+    if (it == cache.end())
+    {
+        it = cache.emplace(key, std::unique_ptr<GridCartesian>(
+            new GridCartesian(coor, gridLD->_simd_layout, gridLD->_processors, *gridHD))).first;
+    }
+
+    return it->second.get();
+}
+
 template <typename T, typename Tio>
 class ContractionDistilMesonField
 {
