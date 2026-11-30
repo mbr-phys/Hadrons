@@ -150,6 +150,10 @@ public:
                                const uint i, const uint j, std::string datasetName,
                                const uint t, const uint chunkSize, std::string tName="");
 
+    // write several full ni x nj blocks, data[k] into group tNames[k], with a single file open
+    void saveTimeSlices(const std::vector<const T *> &data, const std::vector<std::string> &tNames,
+                        std::string datasetName, const uint chunkSize);
+
     template <template <class> class Vec, typename VecT>    // compatibility with A2A
     void load(Vec<VecT> &v, const uint t, const std::string dataset_name, double *tRead = nullptr, GridBase *grid = nullptr);
     template <typename Mat>
@@ -269,6 +273,60 @@ void DistilMatrixIo<T>::saveBlock(const DistilMatrixSetTimeSliceIo<T> &m,
     }
 
     saveBlock(m.data() + offset, i, j, blockSizei, blockSizej, t_name, datasetName, chunkSize);
+}
+
+template <typename T>
+void DistilMatrixIo<T>::saveTimeSlices(const std::vector<const T *> &data,
+                                       const std::vector<std::string> &tNames,
+                                       std::string datasetName,
+                                       const uint chunkSize)
+{
+#ifdef HAVE_HDF5
+    if (data.size() != tNames.size())
+    {
+        HADRONS_ERROR(Size, "number of blocks and time-slice names differ");
+    }
+
+    H5NS::H5File file(filename_,H5F_ACC_RDWR);
+    H5NS::Group rootgroup = file.openGroup(DISTIL_MATRIX_NAME);
+
+    std::vector<hsize_t> dim   = {static_cast<hsize_t>(ni_),
+                                  static_cast<hsize_t>(nj_)},
+                         chunk = {static_cast<hsize_t>(chunkSize),
+                                  static_cast<hsize_t>(chunkSize)};
+    H5NS::DSetCreatPropList plist;
+    plist.setChunk(chunk.size(), chunk.data());
+    plist.setFletcher32();
+
+    for (size_t k = 0; k < data.size(); k++)
+    {
+        H5NS::Group tgroup;
+        if ( H5Lexists( rootgroup.getId(), tNames[k].c_str(), H5P_DEFAULT ) > 0 )
+        {
+            tgroup = rootgroup.openGroup(tNames[k]);
+        }
+        else
+        {
+            tgroup = rootgroup.createGroup(tNames[k]);
+        }
+
+        H5NS::DataSet dataset;
+        if ( H5Lexists( tgroup.getId(), datasetName.c_str(), H5P_DEFAULT ) > 0 )
+        {
+            dataset = tgroup.openDataSet(datasetName);
+        }
+        else
+        {
+            H5NS::DataSpace dataspace;
+            dataspace.setExtentSimple(dim.size(), dim.data());
+            dataset = tgroup.createDataSet(datasetName, Hdf5Type<T>::type(), dataspace, plist);
+        }
+        // full blocks: write the whole dataset
+        dataset.write(data[k], Hdf5Type<T>::type());
+    }
+#else
+    HADRONS_ERROR(Implementation, "distil matrix I/O needs HDF5 library");
+#endif
 }
 
 template <typename T>
