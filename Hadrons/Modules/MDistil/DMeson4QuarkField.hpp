@@ -700,19 +700,43 @@ void TDMeson4QuarkField<FImpl>::execute(void)
     LOG(Message) << "Perambulator I/O summary on this temporal partition: charm reads = " << charmReads
                  << ", light reads = " << lightReads << ", skipped tH = " << skippedTH << std::endl;
 
-    // serial write: one writer per temporal partition, partitions in turn
+    // serial write: one writer per temporal partition, partitions in turn;
+    // each output file is opened once per partition and receives all of its tH blocks
     startTimer("serial write I/O");
     for (int iProcT = 0; iProcT < nProcT; iProcT++)
     {
         if ((iProcT == myProcT) && gridLD->IsBoss())
         {
-            LOG(Message) << "Writing " << storedBlocks.size() << " blocks from temporal partition " << myProcT << std::endl;
-            for (auto &blk : storedBlocks)
+            std::vector<std::vector<unsigned int>> blocksOfFile(nBlocks);
+            for (unsigned int k = 0; k < storedBlocks.size(); k++)
             {
-                const unsigned int tKpi = tKpis[blk.b % nTKpi];
+                blocksOfFile[storedBlocks[k].b].push_back(k);
+            }
+            unsigned int nFiles = 0;
+            for (auto &blks : blocksOfFile)
+            {
+                nFiles += !blks.empty();
+            }
+            LOG(Message) << "Writing " << storedBlocks.size() << " blocks to " << nFiles
+                         << " pairs of files from temporal partition " << myProcT << std::endl;
+            for (unsigned int b = 0; b < nBlocks; b++)
+            {
+                if (blocksOfFile[b].empty())
+                {
+                    continue;
+                }
+                const unsigned int tKpi = tKpis[b % nTKpi];
                 const std::string dataset_name = std::to_string(tKpi)+"-"+std::to_string(tKpi);
-                matrix_ioS[blk.b].saveBlock(blk.S.data(), 0, 0, nDil, nDil, std::to_string(blk.tH), dataset_name, nDil);
-                matrix_ioR[blk.b].saveBlock(blk.R.data(), 0, 0, nDil, nDil, std::to_string(blk.tH), dataset_name, nDil);
+                std::vector<const HADRONS_DISTIL_IO_TYPE *> dataS, dataR;
+                std::vector<std::string>                     tNames;
+                for (auto k : blocksOfFile[b])
+                {
+                    dataS.push_back(storedBlocks[k].S.data());
+                    dataR.push_back(storedBlocks[k].R.data());
+                    tNames.push_back(std::to_string(storedBlocks[k].tH));
+                }
+                matrix_ioS[b].saveTimeSlices(dataS, tNames, dataset_name, nDil);
+                matrix_ioR[b].saveTimeSlices(dataR, tNames, dataset_name, nDil);
             }
         }
         gridHD->Barrier();
