@@ -864,8 +864,10 @@ void TDtoKpiTree<FImpl>::execute(void)
         }
         stopTimer("result time merge");
     };
+    LOG(Message) << "Merging results over all ranks (waits for every temporal partition to finish)" << std::endl;
     mergeResultCorr(Sresults);
     mergeResultCorr(Rresults);
+    LOG(Message) << "Result merge done" << std::endl;
 
     startTimer("results io");
     LOG(Message) << "Writing results to " << par().output << std::endl;
