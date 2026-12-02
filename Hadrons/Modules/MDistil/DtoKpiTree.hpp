@@ -130,8 +130,8 @@ void TDtoKpiTree<FImpl>::setup(void)
     GridCartesian * gridHD = envGetGrid(FermionField);
     GridCartesian * gridLD = envGetSliceGrid(FermionField,gridHD->Nd() -1);
     
-    envTmp   (FermionField,      "fermion3dtmp3" ,1, gridLD);
     envTmp   (PropagatorField,   "prop3dtmp"     ,1, gridLD);
+    envTmp   (PropagatorField,   "prop3dtmpT"    ,1, gridLD);
     envTmp   (ComplexField,      "MColour"       ,1, gridLD);
 
     auto &dilNoise = envGet(DistillationNoise<FImpl>, par().noisePol);
@@ -419,8 +419,8 @@ void TDtoKpiTree<FImpl>::execute(void)
     fillResultMetadata();
     
     // Temporary objects
-    envGetTmp(FermionField,              fermion3dtmp3);
     envGetTmp(PropagatorField,           prop3dtmp);
+    envGetTmp(PropagatorField,           prop3dtmpT);
     envGetTmp(ComplexField,              MColour);
     envGetTmp(std::vector<FermionField>, charmSlices);
     envGetTmp(std::vector<FermionField>, lightSlices);
@@ -704,15 +704,24 @@ void TDtoKpiTree<FImpl>::execute(void)
             unpackField(blasPsih + c*blasK, psiSlices[c]);
         }
     };
-    // res = sum_c tr_s[ outerProductC(a[c], g psi[c]) ], outerProductC(l, r) = conj(l)*r
-    auto colourContract = [&](ColourMatrixField &res, const std::vector<FermionField> &a, const Gamma &g)
+    // res[i] = sum_c tr_s[ outerProductC(a[c], g_i psi[c]) ] for all gammas g_i at once,
+    // with outerProductC(l, r) = conj(l)*r. The spin-colour block
+    //   P[s][s'] = sum_c outerProductC(a[c], psi[c])[s][s']
+    // is built once, then res[i] = sum_{s,s'} g_i[s][s'] P[s][s'] = tr_s[ g_i P^T_s ],
+    // with P^T_s transposed in spin only
+    auto colourContract = [&](ColourMatrixField *res, const std::vector<FermionField> &a,
+                              const std::vector<Gamma::Algebra> &gs)
     {
-        res = Zero();
+        prop3dtmp = Zero();
         for (int c = 0; c < nDil; c++)
         {
-            fermion3dtmp3 = g*psiSlices[c];
-            prop3dtmp = outerProductC(a[c], fermion3dtmp3);
-            res += traceSpin(prop3dtmp);
+            prop3dtmp += outerProductC(a[c], psiSlices[c]);
+        }
+        prop3dtmpT = TransposeIndex<SpinIndex>(prop3dtmp);
+        for (unsigned int gi = 0; gi < gs.size(); gi++)
+        {
+            prop3dtmp = Gamma(gs[gi])*prop3dtmpT;
+            res[gi]   = traceSpin(prop3dtmp);
         }
     };
 
@@ -793,19 +802,13 @@ void TDtoKpiTree<FImpl>::execute(void)
                 for (unsigned int k1i = 0; k1i < kmom1List.size(); k1i++)
                 {
                     computePsi(getRhoRhoDiagMat(RhoRhoGamma+"_p"+kmom1List[k1i], tKpi));
-                    for (unsigned int g34i = 0; g34i < nG34; g34i++)
-                    {
-                        colourContract(MKpiPhi[k1i*nG34 + g34i], lightSlices, Gamma(g34s[g34i]));
-                    }
+                    colourContract(&MKpiPhi[k1i*nG34], lightSlices, g34s);
                 }
                 // & contract phi_l, phi_c, DMesonMF
                 for (unsigned int pi = 0; pi < dK2List.size(); pi++)
                 {
                     computePsi(getMFmult(dK2List[pi].first, dK2List[pi].second, tKpi, tD));
-                    for (unsigned int g12i = 0; g12i < nG12; g12i++)
-                    {
-                        colourContract(MDPhi[pi*nG12 + g12i], charmSlices, Gamma(g12s[g12i]));
-                    }
+                    colourContract(&MDPhi[pi*nG12], charmSlices, g12s);
                 }
                 stopTimer("computation contractPhis Tree");
 
