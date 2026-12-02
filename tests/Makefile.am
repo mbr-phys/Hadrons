@@ -12,6 +12,7 @@ EXTRA_PROGRAMS = \
   Test_fermion_flow			\
   Test_field_io             \
   Test_free_prop            \
+  Test_gamma3pt             \
   Test_gradient_flow		\
   Test_hadrons_meson_3pt    \
   Test_hadrons_spectrum     \
@@ -19,7 +20,8 @@ EXTRA_PROGRAMS = \
   Test_result_bundling      \
   Test_sigma_to_nucleon     \
   Test_stoch_distil         \
-  Test_xi_to_sigma
+  Test_xi_to_sigma          \
+  Test_wilsonclover_solvers
 
 CLEANFILES = $(EXTRA_PROGRAMS)
 
@@ -55,6 +57,9 @@ Test_field_io_LDADD=-lHadrons -lGrid
 Test_free_prop_SOURCES=Test_free_prop.cpp
 Test_free_prop_LDADD=-lHadrons -lGrid
 
+Test_gamma3pt_SOURCES=Test_gamma3pt.cpp
+Test_gamma3pt_LDADD=-lHadrons -lGrid
+
 Test_gradient_flow_SOURCES=Test_gradient_flow.cpp
 Test_gradient_flow_LDADD=-lHadrons -lGrid
 
@@ -78,3 +83,6 @@ Test_stoch_distil_LDADD=-lHadrons -lGrid
 
 Test_xi_to_sigma_SOURCES=Test_xi_to_sigma.cpp
 Test_xi_to_sigma_LDADD=-lHadrons -lGrid
+
+Test_wilsonclover_solvers_SOURCES=Test_wilsonclover_solvers.cpp
+Test_wilsonclover_solvers_LDADD=-lHadrons -lGrid
