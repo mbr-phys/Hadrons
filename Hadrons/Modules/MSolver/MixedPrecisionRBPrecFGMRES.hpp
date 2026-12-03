@@ -64,6 +64,226 @@ public:
     SOLVER_TYPE_ALIASES(FImplOuter,);
     typedef FNonHermitianSchurOpInner SchurFMatInner;
 private:
+    // Restarted GMRES(m) for the single-precision inner solve.
+    //
+    // With an identity preconditioner, Grid's FlexibleGeneralisedMinimalResidual
+    // is plain GMRES(m), but it allocates and zeroes 2(m+1)+2 lattice fields at
+    // every restart (and is rebuilt for every preconditioner application). On
+    // GPUs that allocation dominated the inner solve. This class performs the
+    // same arithmetic (modified Gram-Schmidt Arnoldi, Givens QR, same stopping
+    // rule) but keeps its Krylov basis allocated for the lifetime of the
+    // module, and does not store the redundant preconditioned basis z = v.
+    class InnerGMRES
+    {
+    public:
+        InnerGMRES(const double tolerance,
+                   const unsigned int maxIteration,
+                   const unsigned int restartLength)
+        : tolerance_(tolerance)
+        , maxIteration_(maxIteration)
+        , restartLength_(restartLength)
+        , H_(Eigen::MatrixXcd::Zero(restartLength, restartLength + 1))
+        , y_(restartLength + 1, 0.)
+        , gamma_(restartLength + 1, 0.)
+        , c_(restartLength + 1, 0.)
+        , s_(restartLength + 1, 0.)
+        {}
+
+        // Solves op psi = src from psi = 0; returns the number of iterations.
+        unsigned int operator()(LinearOperatorBase<FermionFieldInner> &op,
+                                const FermionFieldInner &src,
+                                FermionFieldInner &psi)
+        {
+            allocate(src.Grid());
+            psi.Checkerboard() = src.Checkerboard();
+            converged_ = false;
+
+            const RealD ssq = norm2(src);
+            if (ssq == 0.)
+            {
+                psi       = Zero();
+                converged_ = true;
+                return 0;
+            }
+
+            const RealD  rsq        = tolerance_*tolerance_*ssq;
+            unsigned int iterations = 0;
+            RealD        cp         = 0.;
+
+            while (iterations < maxIteration_)
+            {
+                cp = cycle(op, src, psi, rsq, iterations);
+                if (cp <= rsq)
+                {
+                    converged_ = true;
+                    break;
+                }
+            }
+
+            return iterations;
+        }
+
+        bool converged(void) const
+        {
+            return converged_;
+        }
+
+        double matrixTime(void) const
+        {
+            return matrixTimer_.useconds()*1.0e-6;
+        }
+
+        double linalgTime(void) const
+        {
+            return linalgTimer_.useconds()*1.0e-6;
+        }
+
+        void resetTimers(void)
+        {
+            matrixTimer_.Reset();
+            linalgTimer_.Reset();
+        }
+    private:
+        void allocate(GridBase *grid)
+        {
+            if ((grid != grid_) || (v_.size() != restartLength_ + 1))
+            {
+                v_.clear();
+                v_.reserve(restartLength_ + 1);
+                for (unsigned int i = 0; i < restartLength_ + 1; ++i)
+                {
+                    v_.emplace_back(grid);
+                }
+                w_    = std::make_unique<FermionFieldInner>(grid);
+                r_    = std::make_unique<FermionFieldInner>(grid);
+                grid_ = grid;
+            }
+        }
+
+        // One GMRES(m) cycle; returns the estimated squared residual.
+        RealD cycle(LinearOperatorBase<FermionFieldInner> &op,
+                    const FermionFieldInner &src, FermionFieldInner &psi,
+                    const RealD rsq, unsigned int &iterations)
+        {
+            auto  &v  = v_;
+            auto  &w  = *w_;
+            auto  &r  = *r_;
+            RealD cp = 0.;
+
+            w.Checkerboard() = src.Checkerboard();
+            r.Checkerboard() = src.Checkerboard();
+            for (auto &vi: v)
+            {
+                vi.Checkerboard() = src.Checkerboard();
+            }
+
+            matrixTimer_.Start();
+            op.Op(psi, w);
+            matrixTimer_.Stop();
+
+            linalgTimer_.Start();
+            r         = src - w;
+            gamma_[0] = sqrt(norm2(r));
+            if (gamma_[0].real() == 0.)
+            {
+                linalgTimer_.Stop();
+                return 0.;
+            }
+            v[0] = ComplexD(1./gamma_[0])*r;
+            linalgTimer_.Stop();
+
+            for (unsigned int i = 0; i < restartLength_; ++i)
+            {
+                ++iterations;
+
+                // Arnoldi step, modified Gram-Schmidt
+                matrixTimer_.Start();
+                op.Op(v[i], w);
+                matrixTimer_.Stop();
+
+                linalgTimer_.Start();
+                for (unsigned int j = 0; j <= i; ++j)
+                {
+                    H_(i, j) = innerProduct(v[j], w);
+                    w        = w - ComplexD(H_(i, j))*v[j];
+                }
+                H_(i, i + 1) = sqrt(norm2(w));
+                // A zero norm is a lucky breakdown: the solution is exact in
+                // the current subspace and v[i+1] is never used. Record it
+                // now: qrUpdate() below always sets H_(i, i + 1) to zero.
+                const bool breakdown = (std::abs(H_(i, i + 1)) == 0.);
+                if (!breakdown)
+                {
+                    v[i + 1] = ComplexD(1./H_(i, i + 1))*w;
+                }
+                linalgTimer_.Stop();
+
+                qrUpdate(i);
+                cp = norm(gamma_[i + 1]); // as in Grid FGMRES (std or thrust complex)
+
+                if ((i == restartLength_ - 1) || (iterations >= maxIteration_)
+                    || (cp <= rsq) || breakdown)
+                {
+                    computeSolution(psi, i);
+
+                    return cp;
+                }
+            }
+
+            return cp;
+        }
+
+        void qrUpdate(const unsigned int iter)
+        {
+            for (unsigned int i = 0; i < iter; ++i)
+            {
+                auto tmp       = -s_[i]*ComplexD(H_(iter, i)) + c_[i]*ComplexD(H_(iter, i + 1));
+                H_(iter, i)     = conjugate(c_[i])*ComplexD(H_(iter, i)) + conjugate(s_[i])*ComplexD(H_(iter, i + 1));
+                H_(iter, i + 1) = tmp;
+            }
+
+            auto nu  = sqrt(std::norm(H_(iter, iter)) + std::norm(H_(iter, iter + 1)));
+            c_[iter] = H_(iter, iter)/nu;
+            s_[iter] = H_(iter, iter + 1)/nu;
+
+            H_(iter, iter)     = nu;
+            H_(iter, iter + 1) = 0.;
+
+            gamma_[iter + 1] = -s_[iter]*gamma_[iter];
+            gamma_[iter]     = conjugate(c_[iter])*gamma_[iter];
+        }
+
+        void computeSolution(FermionFieldInner &psi, const unsigned int iter)
+        {
+            linalgTimer_.Start();
+            for (int i = iter; i >= 0; --i)
+            {
+                y_[i] = gamma_[i];
+                for (unsigned int k = i + 1; k <= iter; ++k)
+                {
+                    y_[i] = y_[i] - ComplexD(H_(k, i))*y_[k];
+                }
+                y_[i] = y_[i]/ComplexD(H_(i, i));
+            }
+            for (unsigned int i = 0; i <= iter; ++i)
+            {
+                psi = psi + v_[i]*y_[i];
+            }
+            linalgTimer_.Stop();
+        }
+    private:
+        double                                    tolerance_;
+        unsigned int                              maxIteration_;
+        unsigned int                              restartLength_;
+        Eigen::MatrixXcd                          H_;
+        std::vector<ComplexD>                     y_, gamma_, c_, s_;
+        GridBase                                  *grid_{nullptr};
+        std::vector<FermionFieldInner>            v_;
+        std::unique_ptr<FermionFieldInner>        w_, r_;
+        bool                                      converged_{false};
+        GridStopWatch                             matrixTimer_, linalgTimer_;
+    };
+
     class SchurKrylovPreconditioner:
         public LinearFunction<FermionFieldInner>
     {
@@ -74,12 +294,14 @@ private:
                                   const std::string &solver,
                                   const double residual,
                                   const unsigned int maxIteration,
-                                  const unsigned int restartLength)
+                                  const unsigned int restartLength,
+                                  InnerGMRES &gmres)
         : op_(op)
         , solver_(solver)
         , residual_(residual)
         , maxIteration_(maxIteration)
         , restartLength_(restartLength)
+        , gmres_(gmres)
         {}
 
         virtual void operator()(const FermionFieldInner &source,
@@ -95,10 +317,12 @@ private:
             }
             else if (solver_ == "FGMRES")
             {
-                TrivialPrecon<FermionFieldInner> identity;
-                FlexibleGeneralisedMinimalResidual<FermionFieldInner> solver(residual_, maxIteration_, identity, restartLength_, false);
-                solver(op_, source, solution);
-                iterations = std::min<unsigned int>(static_cast<unsigned int>(solver.IterationCount), maxIteration_);
+                // identity-preconditioned FGMRES == GMRES(m), persistent workspace
+                iterations = gmres_(op_, source, solution);
+                if (!gmres_.converged())
+                {
+                    ++unconvergedCount_;
+                }
             }
             else
             {
@@ -124,14 +348,21 @@ private:
         {
             return iterationCount_;
         }
+
+        std::uint64_t getUnconvergedCount(void) const
+        {
+            return unconvergedCount_;
+        }
     private:
         SchurFMatInner &op_;
         std::string     solver_;
         double          residual_;
         unsigned int    maxIteration_;
         unsigned int    restartLength_;
+        InnerGMRES      &gmres_;
         std::uint64_t   applicationCount_{0};
         std::uint64_t   iterationCount_{0};
+        std::uint64_t   unconvergedCount_{0};
     };
 public:
     TMixedPrecisionRBPrecFGMRES(const std::string name);
@@ -202,9 +433,10 @@ ZeroGuesser<FermionFieldOuter> defaultGuesser;                                  
 LinearFunction<FermionFieldOuter> &guesser =                                                 \
     (guesserPt == nullptr) ? defaultGuesser : *guesserPt;                                    \
 SchurFMatInner innerSchur(imat);                                                             \
+innerGmres->resetTimers();                                                                   \
 SchurKrylovPreconditioner innerPreconditioner(                                               \
     innerSchur, par().innerSolver, par().innerResidual,                                      \
-    par().maxInnerIteration, par().innerRestartLength);                                      \
+    par().maxInnerIteration, par().innerRestartLength, *innerGmres);                         \
 MixedPrecisionFlexibleGeneralisedMinimalResidual<                                            \
     FermionFieldOuter, FermionFieldInner> fgmres(                                            \
         par().residual, par().maxOuterIteration, innerGrid,                                  \
@@ -218,7 +450,14 @@ LOG(Message) << "Mixed-precision FGMRES (" << par().innerSolver                 
              << innerPreconditioner.getIterationCount()                                      \
              << " accumulated inner iterations in "                                          \
              << innerPreconditioner.getApplicationCount()                                    \
-             << " preconditioner applications" << std::endl;
+             << " preconditioner applications" << std::endl;                                 \
+if (par().innerSolver == "FGMRES")                                                           \
+{                                                                                            \
+    LOG(Message) << "Inner GMRES: " << innerPreconditioner.getUnconvergedCount()             \
+                 << " unconverged applications, matrix "                                     \
+                 << innerGmres->matrixTime() << " s, linalg "                                \
+                 << innerGmres->linalgTime() << " s" << std::endl;                           \
+}
 
 template <typename FImplInner, typename FImplOuter>
 void TMixedPrecisionRBPrecFGMRES<FImplInner, FImplOuter>::setup(void)
@@ -303,9 +542,15 @@ void TMixedPrecisionRBPrecFGMRES<FImplInner, FImplOuter>::setup(void)
         guesserPt = &envGet(LinearFunction<FermionFieldOuter>, par().outerGuesser);
     }
 
-    auto makeSolver = [&imat, &omat, innerGrid, guesserPt, this](bool subGuess)
+    // Workspace of the inner GMRES, shared by both solvers below and kept for
+    // the module lifetime so the Krylov basis is allocated only once.
+    auto innerGmres = std::make_shared<InnerGMRES>(par().innerResidual,
+                                                   par().maxInnerIteration,
+                                                   par().innerRestartLength);
+
+    auto makeSolver = [&imat, &omat, innerGrid, guesserPt, innerGmres, this](bool subGuess)
     {
-        return [&imat, &omat, innerGrid, guesserPt, subGuess, this]
+        return [&imat, &omat, innerGrid, guesserPt, innerGmres, subGuess, this]
         (FermionFieldOuter &sol, const FermionFieldOuter &source)
         {
             SOLVER_BODY;
