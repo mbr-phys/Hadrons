@@ -154,6 +154,12 @@ public:
     void saveTimeSlices(const std::vector<const T *> &data, const std::vector<std::string> &tNames,
                         std::string datasetName, const uint chunkSize);
 
+    // write several blockSizei x blockSizej sub-blocks at (i,j), data[k] into group tNames[k]
+    // and dataset datasetNames[k], with a single file open
+    void saveBlocks(const std::vector<const T *> &data, const uint i, const uint j,
+                    const uint blockSizei, const uint blockSizej, const std::vector<std::string> &tNames,
+                    const std::vector<std::string> &datasetNames, const uint chunkSize);
+
     template <template <class> class Vec, typename VecT>    // compatibility with A2A
     void load(Vec<VecT> &v, const uint t, const std::string dataset_name, double *tRead = nullptr, GridBase *grid = nullptr);
     template <typename Mat>
@@ -323,6 +329,73 @@ void DistilMatrixIo<T>::saveTimeSlices(const std::vector<const T *> &data,
         }
         // full blocks: write the whole dataset
         dataset.write(data[k], Hdf5Type<T>::type());
+    }
+#else
+    HADRONS_ERROR(Implementation, "distil matrix I/O needs HDF5 library");
+#endif
+}
+
+template <typename T>
+void DistilMatrixIo<T>::saveBlocks(const std::vector<const T *> &data,
+                                   const uint i,
+                                   const uint j,
+                                   const uint blockSizei,
+                                   const uint blockSizej,
+                                   const std::vector<std::string> &tNames,
+                                   const std::vector<std::string> &datasetNames,
+                                   const uint chunkSize)
+{
+#ifdef HAVE_HDF5
+    if ((data.size() != tNames.size()) or (data.size() != datasetNames.size()))
+    {
+        HADRONS_ERROR(Size, "number of blocks, time-slice names and dataset names differ");
+    }
+
+    H5NS::H5File file(filename_,H5F_ACC_RDWR);
+    H5NS::Group rootgroup = file.openGroup(DISTIL_MATRIX_NAME);
+
+    std::vector<hsize_t> dim    = {static_cast<hsize_t>(ni_),
+                                   static_cast<hsize_t>(nj_)},
+                         chunk  = {static_cast<hsize_t>(chunkSize),
+                                   static_cast<hsize_t>(chunkSize)},
+                         count  = {blockSizei, blockSizej},
+                         offset = {static_cast<hsize_t>(i),
+                                   static_cast<hsize_t>(j)},
+                         stride = {1, 1},
+                         block  = {1, 1};
+    H5NS::DSetCreatPropList plist;
+    plist.setChunk(chunk.size(), chunk.data());
+    plist.setFletcher32();
+    H5NS::DataSpace memspace(count.size(), count.data());
+
+    for (size_t k = 0; k < data.size(); k++)
+    {
+        H5NS::Group tgroup;
+        if ( H5Lexists( rootgroup.getId(), tNames[k].c_str(), H5P_DEFAULT ) > 0 )
+        {
+            tgroup = rootgroup.openGroup(tNames[k]);
+        }
+        else
+        {
+            tgroup = rootgroup.createGroup(tNames[k]);
+        }
+
+        H5NS::DataSet dataset;
+        if ( H5Lexists( tgroup.getId(), datasetNames[k].c_str(), H5P_DEFAULT ) > 0 )
+        {
+            dataset = tgroup.openDataSet(datasetNames[k]);
+        }
+        else
+        {
+            H5NS::DataSpace dataspace;
+            dataspace.setExtentSimple(dim.size(), dim.data());
+            dataset = tgroup.createDataSet(datasetNames[k], Hdf5Type<T>::type(), dataspace, plist);
+        }
+
+        H5NS::DataSpace dataspace = dataset.getSpace();
+        dataspace.selectHyperslab(H5S_SELECT_SET, count.data(), offset.data(),
+                                  stride.data(), block.data());
+        dataset.write(data[k], Hdf5Type<T>::type(), memspace, dataspace);
     }
 #else
     HADRONS_ERROR(Implementation, "distil matrix I/O needs HDF5 library");
@@ -585,6 +658,26 @@ private:
                                Side                                     s,
                                const uint                               delta_t,
                                std::map<Side, MDistil::PerambTensor&>   peramb);
+    // TIME-PACKED METHODS (rho-rho with single-timeslice time dilution)
+    bool isSingleTimesliceDilution(Side s);
+    void makePackedRhoComponent(FermionField&               rho_component,
+                                DistillationNoise&          n,
+                                const uint                  n_idx,
+                                const uint                  Dls,
+                                const std::vector<uint>&    ts_list,
+                                LapPack&                    epack);
+    void executeFixedPacked(const FilenameFn&                   filenameDmfFn,
+                            const MetadataFn&                   metadataDmfFn,
+                            Vector<Tio>&                        bBuf,
+                            Vector<T>&                          cBuf,
+                            std::vector<Gamma::Algebra>         gamma,
+                            std::map<Side, DistilVector&>       dv,
+                            std::map<Side, uint>                n_idx,
+                            std::vector<ComplexField>           ph,
+                            std::map<Side, std::vector<uint>>   time_dil_source,
+                            LapPack&                            epack,
+                            TimerArray*                         tarray,
+                            bool                                only_diag);
 public:
     void executeRelative(const FilenameFn&                              filenameDmfFn,
                        const MetadataFn&                                metadataDmfFn,
@@ -1190,6 +1283,14 @@ void DmfComputation<FImpl,T,Tio>
     const uint nExtStrLocal = g_->IsBoss() ? nExtStr/N_ranks 
                                         + nExtStr%N_ranks : nExtStr/N_ranks; // put remainder in boss node
 
+    // rho-rho with single-timeslice time dilution: only diagonal time-dilution blocks are non-zero,
+    // and each lives on its own timeslice, so all of them can be computed in a single kernel pass
+    if(isRho(Side::left) and isRho(Side::right) and isSingleTimesliceDilution(Side::left) and isSingleTimesliceDilution(Side::right))
+    {
+        executeFixedPacked(filenameDmfFn, metadataDmfFn, bBuf, cBuf, gamma, dv, n_idx, ph, time_dil_source, epack, tarray, only_diag);
+        return;
+    }
+
     //loop over left dv batches
     for (uint ibatchL=0 ; ibatchL<time_dil_source.at(Side::left).size()/dvBatchSize_ ; ibatchL++)   //loop over left dv batches
     {
@@ -1379,6 +1480,262 @@ void DmfComputation<FImpl,T,Tio>
                 }
             }
         }
+    }
+}
+
+// TIME-PACKED METHODS
+
+// true if every time-dilution partition of side s is a single timeslice (e.g. exact distillation)
+template <typename FImpl, typename T, typename Tio>
+bool DmfComputation<FImpl,T,Tio>::isSingleTimesliceDilution(Side s)
+{
+    for(uint dt=0 ; dt<distilNoise_.at(s).dilutionSize(Index::t) ; dt++)
+    {
+        if(distilNoise_.at(s).dilutionPartition(Index::t,dt).size()!=1)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// rho component for lap-spin dilution index Dls, with the time-dilution components of
+// all timeslices in ts_list summed into a single field (same per-timeslice content as makeSource)
+template <typename FImpl, typename T, typename Tio>
+void DmfComputation<FImpl,T,Tio>
+::makePackedRhoComponent(FermionField&              rho_component,
+                         DistillationNoise&         n,
+                         const uint                 n_idx,
+                         const uint                 Dls,
+                         const std::vector<uint>&   ts_list,
+                         LapPack&                   epack)
+{
+    std::array<uint,3> d_coor = n.dilutionCoordinates(Dls);
+    uint dk = d_coor[Index::l] , ds = d_coor[Index::s];
+
+    typename DistillationNoise::NoiseType   noise(n.getNoise()[n_idx].data(), nt_, epack.eval.size(), Ns);
+    FermionField                            src3d(g3d_);
+
+    const uint Nt_first = g_->LocalStarts()[nd_ - 1];
+    const uint Nt_local = g_->LocalDimensions()[nd_ - 1];
+    rho_component = Zero();
+    for (auto t : ts_list)
+    {
+        if( (t>=Nt_first) and (t<Nt_first+Nt_local) )
+        {
+            src3d = Zero();
+            for (auto ik : n.dilutionPartition(Index::l, dk))
+            {
+                for (auto is : n.dilutionPartition(Index::s, ds))
+                {
+                    ExtractSliceLocal(evec3d_, epack.evec[ik], 0, t - Nt_first, nd_-1);
+                    evec3d_ = evec3d_*noise(t, ik, is);
+                    tmp3d_  = Zero();
+                    pokeSpin(tmp3d_, evec3d_, is);
+                    src3d  += tmp3d_;
+                }
+            }
+            InsertSliceLocal(src3d, rho_component, 0, t - Nt_first, nd_-1);
+        }
+    }
+}
+
+// rho-rho with single-timeslice time dilution: block dtL-dtR is only non-zero at the timeslice t
+// common to both partitions, and the meson field kernel is local in t. Packing all time sources
+// into one vector per lap-spin index therefore gives every block dtL-dtR at its own timeslice t
+// from a single kernel pass, instead of one pass per time-dilution block.
+template <typename FImpl, typename T, typename Tio>
+void DmfComputation<FImpl,T,Tio>
+::executeFixedPacked(const FilenameFn&                  filenameDmfFn,
+                     const MetadataFn&                  metadataDmfFn,
+                     Vector<Tio>&                       bBuf,
+                     Vector<T>&                         cBuf,
+                     std::vector<Gamma::Algebra>        gamma,
+                     std::map<Side, DistilVector&>      dv,
+                     std::map<Side, uint>               n_idx,
+                     std::vector<ComplexField>          ph,
+                     std::map<Side, std::vector<uint>>  time_dil_source,
+                     LapPack&                           epack,
+                     TimerArray*                        tarray,
+                     bool                               only_diag)
+{
+    const uint vol = g_->_gsites;
+    //parallel IO info
+    const uint i_rank = g_->ThisRank();
+    const uint N_ranks = g_->RankCount();
+    const uint nExtStr = nExt_*nStr_;
+    const uint nExtStrLocal = g_->IsBoss() ? nExtStr/N_ranks
+                                        + nExtStr%N_ranks : nExtStr/N_ranks; // put remainder in boss node
+    const uint nDilL = dilSizeLS_.at(Side::left), nDilR = dilSizeLS_.at(Side::right);
+
+    // map each selected timeslice to its time-dilution index, on each side
+    std::map<Side, std::map<uint,uint>> slice_to_dt = { {Side::left,{}} , {Side::right,{}} };
+    for(auto s : sides)
+    for(auto dt : time_dil_source.at(s))
+    {
+        slice_to_dt.at(s)[distilNoise_.at(s).dilutionPartition(Index::t, dt).front()] = dt;
+    }
+
+    // timeslices selected on both sides are the only non-zero time-dilution blocks
+    std::vector<uint>           ts_list;
+    std::vector<std::string>    ts_names, dataset_names;
+    for(auto &p : slice_to_dt.at(Side::left))
+    {
+        auto itR = slice_to_dt.at(Side::right).find(p.first);
+        if( (itR!=slice_to_dt.at(Side::right).end()) and (!only_diag or (p.second==itR->second)) )
+        {
+            ts_list.push_back(p.first);
+            ts_names.push_back(std::to_string(p.first));
+            dataset_names.push_back(std::to_string(p.second) + "-" + std::to_string(itR->second));
+        }
+    }
+    if(ts_list.empty())
+    {
+        LOG(Warning) << "No time-dilution block with a timeslice in common between left and right, nothing to compute" << std::endl;
+        return;
+    }
+
+    LOG(Message) << "Rho-rho with single-timeslice time dilution: computing all time-dilution blocks in a single pass" << std::endl;
+    LOG(Message) << "Time slices : " << MDistil::timeslicesDump(ts_list) << std::endl;
+
+    // init files and write metadata
+    for(uint iextstr_local=0 ; iextstr_local<nExtStrLocal ; iextstr_local++)
+    {
+        const uint iextstr = iextstr_local + i_rank * nExtStrLocal + (g_->IsBoss() ? 0 : nExtStr%N_ranks );
+        const uint iext = iextstr/nStr_;
+        const uint istr = iextstr%nStr_;
+
+        DistilMatrixIo<Tio> matrix_io(filenameDmfFn(iext, istr, n_idx.at(Side::left), n_idx.at(Side::right)),
+                DISTIL_MATRIX_NAME, nt_, nDilL, nDilR);
+        DistilMesonFieldMetadata<FImpl> md = metadataDmfFn(iext,istr,n_idx.at(Side::left),n_idx.at(Side::right),
+                                fetchDilutionMap(Side::left),fetchDilutionMap(Side::right));
+        START_TIMER("IO: file creation");
+        matrix_io.initFile(md);
+        STOP_TIMER("IO: file creation");
+    }
+    g_->Barrier();
+
+    LOG(Message) << "Computing (or loading) left distil vector:" << std::endl;
+    START_TIMER("distil vectors");
+    for(uint iD=0 ; iD<nDilL ; iD++)
+    {
+        makePackedRhoComponent(dv.at(Side::left)[iD], distilNoise_.at(Side::left), n_idx.at(Side::left), iD, ts_list, epack);
+    }
+    STOP_TIMER("distil vectors");
+
+    uint nblocki = nDilL/blockSize_ + (((nDilL % blockSize_) != 0) ? 1 : 0);
+    uint nblockj = nDilR/blockSize_ + (((nDilR % blockSize_) != 0) ? 1 : 0);
+
+    // loop over blocks
+    for(uint i=0 ; i<nDilL ; i+=blockSize_) //set according to memory size
+    for(uint j=0 ; j<nDilR ; j+=blockSize_)
+    {
+        double flops=0.0, bytes=0.0, time_kernel=0.0, nodes=g_->NodeCount();
+        // iblock_size is the size of the current block (indexed by i); N_i-i is the size of the possible remainder block
+        uint iblock_size = MIN(nDilL-i,blockSize_);
+        uint jblock_size = MIN(nDilR-j,blockSize_);
+
+        DistilMatrixSetIo<Tio> block(bBuf.data(), nExtStrLocal , nt_, iblock_size, jblock_size);
+
+        LOG(Message) << "Distil matrix block "
+        << j/blockSize_ + nblocki*i/blockSize_ + 1
+        << "/" << nblocki*nblockj << " [" << i << " .. "
+        << i+iblock_size-1 << ", " << j << " .. " << j+jblock_size-1 << "]"
+        << std::endl;
+
+        // loop over cache blocks within the current block
+        for(uint jj=0 ; jj<jblock_size ; jj+=cacheSize_)
+        {
+            uint jcache_size = MIN(jblock_size-jj,cacheSize_);
+
+            LOG(Message) << "Computing (or loading) right distil vector block " << j+jj << std::endl;
+            START_TIMER("distil vectors");
+            for(uint iD=0 ; iD<jcache_size ; iD++)
+            {
+                makePackedRhoComponent(dv.at(Side::right)[iD], distilNoise_.at(Side::right), n_idx.at(Side::right), j+jj+iD, ts_list, epack);
+            }
+            STOP_TIMER("distil vectors");
+
+            for(uint ii=0 ; ii<iblock_size ; ii+=cacheSize_)
+            {
+                uint icache_size = MIN(iblock_size-ii,cacheSize_);
+
+                DistilMatrixSetCache<T> cache(cBuf.data(), nExt_, nStr_, nt_, icache_size, jcache_size);
+
+                double timer = 0.0;
+                START_TIMER("kernel");
+                // multinode operation saving answer to cBuf
+                A2Autils<FImpl>::MesonField(cache, &dv.at(Side::left)[i+ii], &dv.at(Side::right)[0], gamma, ph, nd_ - 1, &timer);
+                STOP_TIMER("kernel");
+
+                time_kernel += timer;
+
+                flops += vol*(2*8.0+6.0+8.0*nExt_)*icache_size*jcache_size*nStr_;
+                bytes += vol*(12.0*sizeof(T))*icache_size*jcache_size
+                        +  vol*(2.0*sizeof(T)*nExt_)*icache_size*jcache_size*nStr_;
+
+                // copy cache to ioblock
+                g_->Barrier();
+                START_TIMER("cache copy");
+                uint ts_size = ts_list.size();
+                thread_for_collapse(4,iextstr_local,nExtStrLocal,{
+                for(uint it=0;it<ts_size;it++)
+                for(uint iii=0;iii<icache_size;iii++)
+                for(uint jjj=0;jjj<jcache_size;jjj++)
+                {
+                    const uint iextstr = iextstr_local + i_rank * nExtStrLocal + (g_->IsBoss() ? 0 : nExtStr%N_ranks );
+                    const uint iext = iextstr/nStr_;
+                    const uint istr = iextstr%nStr_;
+                    block(iextstr_local,ts_list[it],ii+iii,jj+jjj) = cache(iext,istr,ts_list[it],iii,jjj);
+                }
+                });
+                STOP_TIMER("cache copy");
+                g_->Barrier();
+            }
+        }
+        LOG(Message) << "Kernel perf (flops) " << flops/time_kernel/1.0e3/nodes
+                    << " Gflop/s/node " << std::endl;
+        LOG(Message) << "Kernel perf (read) " << bytes/time_kernel*1.0e6/1024/1024/1024/nodes
+                    << " GB/s/node "  << std::endl;
+        blockCounter_++;
+        blockFlops_ += flops/time_kernel/1.0e3/nodes ;
+        blockBytes_ += bytes/time_kernel*1.0e6/1024/1024/1024/nodes;
+
+        // io section: one file open per (ext,str) writes this block for all timeslices
+        LOG(Message) << "Starting parallel IO. Rank count=" << N_ranks << std::endl;
+        double ioTime = -GET_TIMER("IO: write block");
+        START_TIMER("IO: total");
+#ifdef HADRONS_DISTIL_PARALLEL_IO
+        g_->Barrier();
+        for(uint iextstr_local=0 ; iextstr_local<nExtStrLocal ; iextstr_local++)
+        {
+            const uint iextstr = iextstr_local + i_rank * nExtStrLocal + (g_->IsBoss() ? 0 : nExtStr%N_ranks );
+            const uint iext = iextstr/nStr_;
+            const uint istr = iextstr%nStr_;
+
+            std::vector<const Tio *> data;
+            for(auto t : ts_list)
+            {
+                data.push_back(bBuf.data() + (static_cast<size_t>(iextstr_local)*nt_ + t)*iblock_size*jblock_size);
+            }
+
+            DistilMatrixIo<Tio> matrix_io(filenameDmfFn(iext, istr, n_idx.at(Side::left), n_idx.at(Side::right)),
+                    DISTIL_MATRIX_NAME, nt_, nDilL, nDilR);
+            START_TIMER("IO: write block");
+            matrix_io.saveBlocks(data, i, j, iblock_size, jblock_size, ts_names, dataset_names, blockSize_);
+            STOP_TIMER("IO: write block");
+        }
+        g_->Barrier();
+#else
+    HADRONS_ERROR(Implementation, "DistilMesonField serial IO not implemented.");
+#endif
+        STOP_TIMER("IO: total");
+        ioTime    += GET_TIMER("IO: write block");
+        size_t bytesBlockSize  = static_cast<size_t>(nExtStrLocal)*ts_list.size()*iblock_size*jblock_size*sizeof(Tio);
+        double iospeed = bytesBlockSize/ioTime*1.0e6/1024/1024;
+        LOG(Message)    << "HDF5 IO done " << sizeString(bytesBlockSize) << " in "
+                        << ioTime  << " us (" << iospeed << " MB/s)" << std::endl;
+        blockIoSpeed_ += iospeed;
     }
 }
 
