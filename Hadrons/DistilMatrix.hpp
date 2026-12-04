@@ -1615,6 +1615,165 @@ void DmfComputation<FImpl,T,Tio>
     }
     g_->Barrier();
 
+    // io: one file open per (ext,str) writes block (i,j) of bBuf for all timeslices, returns MB/s
+    auto saveIoBlock = [&](const uint i, const uint j, const uint iblock_size, const uint jblock_size)
+    {
+        LOG(Message) << "Starting parallel IO. Rank count=" << N_ranks << std::endl;
+        double ioTime = -GET_TIMER("IO: write block");
+        START_TIMER("IO: total");
+#ifdef HADRONS_DISTIL_PARALLEL_IO
+        g_->Barrier();
+        for(uint iextstr_local=0 ; iextstr_local<nExtStrLocal ; iextstr_local++)
+        {
+            const uint iextstr = iextstr_local + i_rank * nExtStrLocal + (g_->IsBoss() ? 0 : nExtStr%N_ranks );
+            const uint iext = iextstr/nStr_;
+            const uint istr = iextstr%nStr_;
+
+            std::vector<const Tio *> data;
+            for(auto t : ts_list)
+            {
+                data.push_back(bBuf.data() + (static_cast<size_t>(iextstr_local)*nt_ + t)*iblock_size*jblock_size);
+            }
+
+            DistilMatrixIo<Tio> matrix_io(filenameDmfFn(iext, istr, n_idx.at(Side::left), n_idx.at(Side::right)),
+                    DISTIL_MATRIX_NAME, nt_, nDilL, nDilR);
+            START_TIMER("IO: write block");
+            matrix_io.saveBlocks(data, i, j, iblock_size, jblock_size, ts_names, dataset_names, blockSize_);
+            STOP_TIMER("IO: write block");
+        }
+        g_->Barrier();
+#else
+    HADRONS_ERROR(Implementation, "DistilMesonField serial IO not implemented.");
+#endif
+        STOP_TIMER("IO: total");
+        ioTime    += GET_TIMER("IO: write block");
+        size_t bytesBlockSize  = static_cast<size_t>(nExtStrLocal)*ts_list.size()*iblock_size*jblock_size*sizeof(Tio);
+        double iospeed = bytesBlockSize/ioTime*1.0e6/1024/1024;
+        LOG(Message)    << "HDF5 IO done " << sizeString(bytesBlockSize) << " in "
+                        << ioTime  << " us (" << iospeed << " MB/s)" << std::endl;
+        return iospeed;
+    };
+
+    uint nblocki = nDilL/blockSize_ + (((nDilL % blockSize_) != 0) ? 1 : 0);
+    uint nblockj = nDilR/blockSize_ + (((nDilR % blockSize_) != 0) ? 1 : 0);
+
+    // exact distillation: the noise is 1 and spin dilution is full, so the field factorises as
+    //   M_{(k,s),(k',s')}(p,t) = V_{kk'}(p,t) Gamma_{ss'},  V_{kk'}(p,t) = sum_x v_k^dag(x,t) e^{ipx} v_k'(x,t)
+    // V is computed once with spin-0 vectors and Identity, then expanded for each gamma
+    if(isExact_)
+    {
+        const uint nLapL = distilNoise_.at(Side::left).dilutionSize(Index::l);
+        const uint nLapR = distilNoise_.at(Side::right).dilutionSize(Index::l);
+        const bool sameVectors = (&distilNoise_.at(Side::left) == &distilNoise_.at(Side::right))
+                                 and (n_idx.at(Side::left) == n_idx.at(Side::right));
+        const uint nVecNeeded = nLapL + (sameVectors ? 0 : nLapR);
+
+        if(dv.at(Side::left).size() < nVecNeeded)
+        {
+            HADRONS_ERROR(Size, "left distil vector too small to hold the spin-0 Laplacian vectors");
+        }
+        LOG(Message) << "Exact distillation: spin-factorised computation M = V(p,t) x Gamma" << std::endl;
+
+        // spin-0 Laplacian vectors: left in dv left [0,nLapL), right in [nLapL,nLapL+nLapR) unless identical
+        LOG(Message) << "Computing spin-0 Laplacian vectors" << std::endl;
+        START_TIMER("distil vectors");
+        for(uint k=0 ; k<nLapL ; k++)
+        {
+            makePackedRhoComponent(dv.at(Side::left)[k], distilNoise_.at(Side::left), n_idx.at(Side::left),
+                                   distilNoise_.at(Side::left).dilutionIndex(0,k,0), ts_list, epack);
+        }
+        if(!sameVectors)
+        {
+            for(uint k=0 ; k<nLapR ; k++)
+            {
+                makePackedRhoComponent(dv.at(Side::left)[nLapL+k], distilNoise_.at(Side::right), n_idx.at(Side::right),
+                                       distilNoise_.at(Side::right).dilutionIndex(0,k,0), ts_list, epack);
+            }
+        }
+        STOP_TIMER("distil vectors");
+        const FermionField *rhs = sameVectors ? &dv.at(Side::left)[0] : &dv.at(Side::left)[nLapL];
+
+        // V(p,t) for all momenta and timeslices in a single kernel call
+        std::vector<T>                  vBuf(static_cast<size_t>(nExt_)*nt_*nLapL*nLapR);
+        DistilMatrixSetCache<T>         vmat(vBuf.data(), nExt_, 1, nt_, nLapL, nLapR);
+        std::vector<Gamma::Algebra>     identity = {Gamma::Algebra::Identity};
+        double timer = 0.0, nodes = g_->NodeCount();
+        double time_kernel = -GET_TIMER("kernel");
+        START_TIMER("kernel");
+        A2Autils<FImpl>::MesonField(vmat, &dv.at(Side::left)[0], rhs, identity, ph, nd_ - 1, &timer);
+        STOP_TIMER("kernel");
+        time_kernel += GET_TIMER("kernel");
+
+        double flops = vol*(2*8.0+6.0+8.0*nExt_)*nLapL*nLapR;
+        double bytes = vol*(12.0*sizeof(T))*nLapL*nLapR + vol*(2.0*sizeof(T)*nExt_)*nLapL*nLapR;
+        LOG(Message) << "Kernel perf (flops) " << flops/time_kernel/1.0e3/nodes
+                    << " Gflop/s/node " << std::endl;
+        LOG(Message) << "Kernel perf (read) " << bytes/time_kernel*1.0e6/1024/1024/1024/nodes
+                    << " GB/s/node "  << std::endl;
+        blockCounter_++;
+        blockFlops_ += flops/time_kernel/1.0e3/nodes ;
+        blockBytes_ += bytes/time_kernel*1.0e6/1024/1024/1024/nodes;
+
+        // spin matrices of the requested gammas, gmat[istr][s*Ns+s'] = Gamma_{ss'}
+        std::vector<std::vector<T>> gmat(nStr_, std::vector<T>(Ns*Ns));
+        SpinMatrix unit = Zero();
+        for(uint s=0 ; s<Ns ; s++)
+        {
+            unit()(s,s)() = 1.;
+        }
+        for(uint istr=0 ; istr<nStr_ ; istr++)
+        {
+            SpinMatrix gm = unit*Gamma(gamma[istr]);
+            for(uint s=0 ; s<Ns ; s++)
+            for(uint sp=0 ; sp<Ns ; sp++)
+            {
+                gmat[istr][s*Ns+sp] = gm()(s,sp)();
+            }
+        }
+
+        // expand V x Gamma into the io blocks (lap-spin index D = s + Ns*k) and write
+        double ioSpeedSum = 0.0;
+        uint   nIoBlocks  = 0;
+        const uint ts_size = ts_list.size();
+        for(uint i=0 ; i<nDilL ; i+=blockSize_)
+        for(uint j=0 ; j<nDilR ; j+=blockSize_)
+        {
+            uint iblock_size = MIN(nDilL-i,blockSize_);
+            uint jblock_size = MIN(nDilR-j,blockSize_);
+
+            DistilMatrixSetIo<Tio> block(bBuf.data(), nExtStrLocal , nt_, iblock_size, jblock_size);
+
+            LOG(Message) << "Distil matrix block "
+            << j/blockSize_ + nblocki*i/blockSize_ + 1
+            << "/" << nblocki*nblockj << " [" << i << " .. "
+            << i+iblock_size-1 << ", " << j << " .. " << j+jblock_size-1 << "]"
+            << std::endl;
+
+            START_TIMER("spin expansion");
+            thread_for_collapse(2,iextstr_local,nExtStrLocal,{
+            for(uint it=0;it<ts_size;it++)
+            {
+                const uint iextstr = iextstr_local + i_rank * nExtStrLocal + (g_->IsBoss() ? 0 : nExtStr%N_ranks );
+                const uint iext = iextstr/nStr_;
+                const uint istr = iextstr%nStr_;
+                const uint t    = ts_list[it];
+                for(uint ii=0;ii<iblock_size;ii++)
+                for(uint jj=0;jj<jblock_size;jj++)
+                {
+                    const uint DL = i+ii, DR = j+jj;
+                    block(iextstr_local,t,ii,jj) = vmat(iext,0,t,DL/Ns,DR/Ns)*gmat[istr][(DL%Ns)*Ns+DR%Ns];
+                }
+            }
+            });
+            STOP_TIMER("spin expansion");
+
+            ioSpeedSum += saveIoBlock(i, j, iblock_size, jblock_size);
+            nIoBlocks++;
+        }
+        blockIoSpeed_ += ioSpeedSum/nIoBlocks;
+        return;
+    }
+
     LOG(Message) << "Computing (or loading) left distil vector:" << std::endl;
     START_TIMER("distil vectors");
     for(uint iD=0 ; iD<nDilL ; iD++)
@@ -1622,9 +1781,6 @@ void DmfComputation<FImpl,T,Tio>
         makePackedRhoComponent(dv.at(Side::left)[iD], distilNoise_.at(Side::left), n_idx.at(Side::left), iD, ts_list, epack);
     }
     STOP_TIMER("distil vectors");
-
-    uint nblocki = nDilL/blockSize_ + (((nDilL % blockSize_) != 0) ? 1 : 0);
-    uint nblockj = nDilR/blockSize_ + (((nDilR % blockSize_) != 0) ? 1 : 0);
 
     // loop over blocks
     for(uint i=0 ; i<nDilL ; i+=blockSize_) //set according to memory size
@@ -1702,40 +1858,7 @@ void DmfComputation<FImpl,T,Tio>
         blockBytes_ += bytes/time_kernel*1.0e6/1024/1024/1024/nodes;
 
         // io section: one file open per (ext,str) writes this block for all timeslices
-        LOG(Message) << "Starting parallel IO. Rank count=" << N_ranks << std::endl;
-        double ioTime = -GET_TIMER("IO: write block");
-        START_TIMER("IO: total");
-#ifdef HADRONS_DISTIL_PARALLEL_IO
-        g_->Barrier();
-        for(uint iextstr_local=0 ; iextstr_local<nExtStrLocal ; iextstr_local++)
-        {
-            const uint iextstr = iextstr_local + i_rank * nExtStrLocal + (g_->IsBoss() ? 0 : nExtStr%N_ranks );
-            const uint iext = iextstr/nStr_;
-            const uint istr = iextstr%nStr_;
-
-            std::vector<const Tio *> data;
-            for(auto t : ts_list)
-            {
-                data.push_back(bBuf.data() + (static_cast<size_t>(iextstr_local)*nt_ + t)*iblock_size*jblock_size);
-            }
-
-            DistilMatrixIo<Tio> matrix_io(filenameDmfFn(iext, istr, n_idx.at(Side::left), n_idx.at(Side::right)),
-                    DISTIL_MATRIX_NAME, nt_, nDilL, nDilR);
-            START_TIMER("IO: write block");
-            matrix_io.saveBlocks(data, i, j, iblock_size, jblock_size, ts_names, dataset_names, blockSize_);
-            STOP_TIMER("IO: write block");
-        }
-        g_->Barrier();
-#else
-    HADRONS_ERROR(Implementation, "DistilMesonField serial IO not implemented.");
-#endif
-        STOP_TIMER("IO: total");
-        ioTime    += GET_TIMER("IO: write block");
-        size_t bytesBlockSize  = static_cast<size_t>(nExtStrLocal)*ts_list.size()*iblock_size*jblock_size*sizeof(Tio);
-        double iospeed = bytesBlockSize/ioTime*1.0e6/1024/1024;
-        LOG(Message)    << "HDF5 IO done " << sizeString(bytesBlockSize) << " in "
-                        << ioTime  << " us (" << iospeed << " MB/s)" << std::endl;
-        blockIoSpeed_ += iospeed;
+        blockIoSpeed_ += saveIoBlock(i, j, iblock_size, jblock_size);
     }
 }
 
