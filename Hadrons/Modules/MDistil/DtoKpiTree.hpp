@@ -31,7 +31,21 @@ BEGIN_HADRONS_NAMESPACE
  *             -> two colour traces                                      *
  *  Rresults : colour rearranged bilinears in Hamiltonian                *
  *             -> one colour trace                                       *
- *                                                                       * 
+ *                                                                       *
+ *  Optionally (gammasDtoP non-empty) also the D -> P bilinear           *
+ *  three-point function, a by-product of the same D-side object:        *
+ *                                                                       *
+ *           ______ v1 g v5 ______                                       *
+ *          /                     \                                      *
+ *  M(rho1,rho2)                   M(phi2,rho5)                          *
+ *          \_____________________/                                      *
+ *                                                                       *
+ *  D(t=tD)        J(t)            P(tKpi)                               *
+ *                                                                       *
+ *  Dresults : sum_x e^{i momH.x} tr[ conj(phi_c) g phi_l ... ]          *
+ *             with momH = -(momD + momP), i.e. all momentum labels      *
+ *             (meson-field convention e^{ipx}) sum to zero              *
+ *                                                                       *
  *************************************************************************/
 BEGIN_MODULE_NAMESPACE(MDistil)
 
@@ -58,6 +72,8 @@ public:
                                     std::string,               momHw,           // momentum injected into Hw
                                     std::vector<std::string>,  momsD,           // list of momenta of incoming D meson
                                     std::vector<std::string>,  momsKpi,         // list of possible momenta of final states (if empty, will assume all up to P^2=4
+                                    std::string,               gammasDtoP,      // space-separated gammas of the D->P current (empty: no D->P output); P momenta = rho-phi momenta of the K-pi list
+                                    int,                       skipKpi,         // only compute the D->P output (1) or also the K-pi outputs (0)
                                    );
 };
 
@@ -80,6 +96,20 @@ public:
                                         std::string,          momHw,
                                         unsigned int,         tD,
                                         unsigned int,         tKpi,
+                                        std::vector<Complex>, corr);
+    };
+    class ResultDtoP: Serializable
+    {
+    public:
+        GRID_SERIALIZABLE_CLASS_MEMBERS(ResultDtoP,
+                                        std::string,          gammaD,
+                                        std::string,          gammaP,
+                                        std::string,          gammaH,
+                                        std::string,          momD,
+                                        std::string,          momP,
+                                        std::string,          momH,
+                                        unsigned int,         tD,
+                                        unsigned int,         tP,
                                         std::vector<Complex>, corr);
     };
     // constructor
@@ -118,7 +148,7 @@ std::vector<std::string> TDtoKpiTree<FImpl>::getInput(void)
 template <typename FImpl>
 std::vector<std::string> TDtoKpiTree<FImpl>::getOutput(void)
 {
-    std::vector<std::string> out = {getName()+"_singlet",getName()+"_rearranged"};
+    std::vector<std::string> out = {getName()+"_singlet",getName()+"_rearranged",getName()+"_DtoP"};
     
     return out;
 }
@@ -141,7 +171,6 @@ void TDtoKpiTree<FImpl>::setup(void)
 
     envTmp(std::vector<FermionField>, "charmSlices", 1, nDil, gridLD);
     envTmp(std::vector<FermionField>, "lightSlices", 1, nDil, gridLD);
-    envTmp(std::vector<FermionField>, "psiSlices",   1, nDil, gridLD);
 
     if (par().readRaw3DField == 0)
     {
@@ -152,6 +181,7 @@ void TDtoKpiTree<FImpl>::setup(void)
 
     envCreate(HadronsSerializable, getName()+"_singlet", 1, 0);
     envCreate(HadronsSerializable, getName()+"_rearranged", 1, 0);
+    envCreate(HadronsSerializable, getName()+"_DtoP", 1, 0);
 }
 
 // execution ///////////////////////////////////////////////////////////////////
@@ -203,7 +233,8 @@ void TDtoKpiTree<FImpl>::execute(void)
                         if (Kpi1P2 <= 4)
                         {
                             std::string Kpimom1 = std::to_string(i) + "_" + std::to_string(j) + "_" + std::to_string(k);
-                            int o(dmomI[0]-i), p(dmomI[1]-j), q(dmomI[2]-k);
+                            // all meson fields carry e^{+ipx}: the labels of D, rho-rho and rho-phi sum to zero
+                            int o(-dmomI[0]-i), p(-dmomI[1]-j), q(-dmomI[2]-k);
                             int Kpi2P2 = o*o + p*p + q*q;
                             if ((std::abs(o) <= 2) && (std::abs(p) <= 2) && (std::abs(q) <= 2) && (Kpi2P2 <= 4))
                             {
@@ -232,7 +263,8 @@ void TDtoKpiTree<FImpl>::execute(void)
                 std::vector<int> kmomI = strToVec<int>(kmom);
                 std::string Kpimom1 = std::to_string(kmomI[0]) + "_" + std::to_string(kmomI[1]) + "_" + std::to_string(kmomI[2]);
                 int Kpi1P2 = kmomI[0]*kmomI[0] + kmomI[1]*kmomI[1] + kmomI[2]*kmomI[2];
-                int o(dmomI[0]-kmomI[0]), p(dmomI[1]-kmomI[1]), q(dmomI[2]-kmomI[2]);
+                // all meson fields carry e^{+ipx}: the labels of D, rho-rho and rho-phi sum to zero
+                int o(-dmomI[0]-kmomI[0]), p(-dmomI[1]-kmomI[1]), q(-dmomI[2]-kmomI[2]);
                 int Kpi2P2 = o*o + p*p + q*q;
                 if ((std::abs(o) <= 2) && (std::abs(p) <= 2) && (std::abs(q) <= 2) && (Kpi2P2 <= 4))
                 {
@@ -254,6 +286,48 @@ void TDtoKpiTree<FImpl>::execute(void)
         Kpimoms.try_emplace(dstr, Kpims);
         LOG(Message) << "Will calculate " << Kpims.size() << " K-pi final state combinations for D meson momentum = " + dmom << std::endl;
     }
+
+    // D->P: the P is the rho-phi meson field, at every rho-phi momentum of the K-pi list
+    const bool doKpi  = (par().skipKpi == 0);
+    std::vector<Gamma::Algebra> gammasDtoP;
+    if (!par().gammasDtoP.empty())
+    {
+        gammasDtoP = strToVec<Gamma::Algebra>(par().gammasDtoP);
+    }
+    const bool doDtoP = !gammasDtoP.empty();
+    if (!doKpi && !doDtoP)
+    {
+        HADRONS_ERROR(Argument, "skipKpi = 1 requires a non-empty gammasDtoP");
+    }
+    std::vector<std::pair<std::string, std::string>> dPList;
+    if (doDtoP)
+    {
+        for (auto &dmom : Dmoms)
+        {
+            for (auto &K : Kpimoms.at(dmom))
+            {
+                std::pair<std::string, std::string> dP(dmom, K[1]);
+                if (std::find(dPList.begin(), dPList.end(), dP) == dPList.end())
+                {
+                    dPList.push_back(dP);
+                }
+            }
+        }
+        LOG(Message) << "Will calculate " << dPList.size() << " D->P momentum combinations for "
+                     << gammasDtoP.size() << " currents" << std::endl;
+    }
+    // momentum label "a_b_c" -> {a,b,c}
+    auto momLabelToVec = [](std::string label)
+    {
+        std::replace(label.begin(), label.end(), '_', ' ');
+        return strToVec<int>(label);
+    };
+    // current momentum such that all momentum labels sum to zero
+    auto momHLabel = [&](const std::string &dmom, const std::string &pmom)
+    {
+        std::vector<int> d = momLabelToVec(dmom), p = momLabelToVec(pmom);
+        return std::to_string(-d[0]-p[0]) + "_" + std::to_string(-d[1]-p[1]) + "_" + std::to_string(-d[2]-p[2]);
+    };
 
     std::vector<unsigned int> tKpis = par().tKpis; 
     for(auto tKpi : tKpis)
@@ -298,11 +372,14 @@ void TDtoKpiTree<FImpl>::execute(void)
         std::string mfPath = par().RhoRhoStem + "rho-rho." + std::to_string(vm().getTrajectory()) + "/" + key + ".h5";
         addRhoRhoTimes(key, mfPath, tDs);
     }
-    for (auto kmom : Kpilist)
+    if (doKpi)
     {
-        std::string key = RhoRhoGamma + "_p" + kmom;
-        std::string mfPath = par().RhoRhoStem + "rho-rho." + std::to_string(vm().getTrajectory()) + "/" + key + ".h5";
-        addRhoRhoTimes(key, mfPath, tKpis);
+        for (auto kmom : Kpilist)
+        {
+            std::string key = RhoRhoGamma + "_p" + kmom;
+            std::string mfPath = par().RhoRhoStem + "rho-rho." + std::to_string(vm().getTrajectory()) + "/" + key + ".h5";
+            addRhoRhoTimes(key, mfPath, tKpis);
+        }
     }
 
     std::map<std::string, ContractionDistilMesonField<ComplexD,ComplexF>> RhoRhoMesonMFs;
@@ -334,11 +411,20 @@ void TDtoKpiTree<FImpl>::execute(void)
     std::vector<GammaPair> gammas = strToVec<GammaPair>(par().gammas);
 
     std::vector<Result> Sresults, Rresults;
-    int resultSize = gammas.size()*tDs.size()*tKpis.size()*nMoms;
+    int resultSize = doKpi ? gammas.size()*tDs.size()*tKpis.size()*nMoms : 0;
     Sresults.resize(resultSize);
     Rresults.resize(resultSize);
-    LOG(Message) << "Results objects have gammas (" << gammas.size() << ") * tDs (" << tDs.size() 
+    LOG(Message) << "Results objects have gammas (" << gammas.size() << ") * tDs (" << tDs.size()
                  << ") * tKpis (" << tKpis.size() << ") * nMoms (" << nMoms << ") = " << resultSize << " size" << std::endl;
+    std::vector<ResultDtoP> Dresults;
+    const unsigned int nDtoP = dPList.size()*gammasDtoP.size();
+    Dresults.resize(tDs.size()*tKpis.size()*nDtoP);
+    if (doDtoP)
+    {
+        LOG(Message) << "D->P results objects have gammas (" << gammasDtoP.size() << ") * tDs (" << tDs.size()
+                     << ") * tPs (" << tKpis.size() << ") * nMoms (" << dPList.size() << ") = " << Dresults.size()
+                     << " size" << std::endl;
+    }
     int counter = 0;
     for (unsigned int tDi = 0; tDi < tDs.size(); tDi++)
     {
@@ -355,11 +441,18 @@ void TDtoKpiTree<FImpl>::execute(void)
             const int tDMinusTKpi = (static_cast<int>(tD) - static_cast<int>(tKpi) + nT) % nT;
             const int tKpiMinusTD = (static_cast<int>(tKpi) - static_cast<int>(tD) + nT) % nT;
             unsigned int size = (tDMinusTKpi < tKpiMinusTD) ? (tDMinusTKpi - 1) : (tKpiMinusTD - 1);
-            for (unsigned int i = 0; i < nMoms*gammas.size(); i++)
+            if (doKpi)
             {
-                unsigned int ridx = counter*nMoms*gammas.size() + i;
-                Sresults[ridx].corr.assign(size, Complex(0.0, 0.0));
-                Rresults[ridx].corr.assign(size, Complex(0.0, 0.0));
+                for (unsigned int i = 0; i < nMoms*gammas.size(); i++)
+                {
+                    unsigned int ridx = counter*nMoms*gammas.size() + i;
+                    Sresults[ridx].corr.assign(size, Complex(0.0, 0.0));
+                    Rresults[ridx].corr.assign(size, Complex(0.0, 0.0));
+                }
+            }
+            for (unsigned int i = 0; i < nDtoP; i++)
+            {
+                Dresults[counter*nDtoP + i].corr.assign(size, Complex(0.0, 0.0));
             }
             counter++;
         }
@@ -416,15 +509,45 @@ void TDtoKpiTree<FImpl>::execute(void)
             }
         }
     };
-    fillResultMetadata();
-    
+    if (doKpi)
+    {
+        fillResultMetadata();
+    }
+
+    // D->P results ordered as (tD, tP, (momD,momP), gamma)
+    for (unsigned int tDi = 0; tDi < tDs.size(); tDi++)
+    {
+        for (unsigned int tKpii = 0; tKpii < tKpis.size(); tKpii++)
+        {
+            unsigned int ddx = (tDi*tKpis.size() + tKpii)*nDtoP;
+            for (auto &dP : dPList)
+            {
+                for (auto g : gammasDtoP)
+                {
+                    std::stringstream gH;
+                    gH << g;
+
+                    Dresults[ddx].gammaD = DGamma;
+                    Dresults[ddx].gammaP = RhoPhiGamma;
+                    Dresults[ddx].gammaH = gH.str();
+                    Dresults[ddx].momD   = dP.first;
+                    Dresults[ddx].momP   = dP.second;
+                    Dresults[ddx].momH   = momHLabel(dP.first, dP.second);
+                    Dresults[ddx].tD     = tDs[tDi];
+                    Dresults[ddx].tP     = tKpis[tKpii];
+
+                    ddx++;
+                }
+            }
+        }
+    }
+
     // Temporary objects
     envGetTmp(PropagatorField,           prop3dtmp);
     envGetTmp(PropagatorField,           prop3dtmpT);
     envGetTmp(ComplexField,              MColour);
     envGetTmp(std::vector<FermionField>, charmSlices);
     envGetTmp(std::vector<FermionField>, lightSlices);
-    envGetTmp(std::vector<FermionField>, psiSlices);
 
     const int nDil = nDL * nDS;
     const bool readRaw3DField = (par().readRaw3DField != 0);
@@ -511,7 +634,6 @@ void TDtoKpiTree<FImpl>::execute(void)
     };
 
     std::map<std::string, DistilMesonFieldMatrix<ComplexD>> rhoPhiMatCache;
-    std::map<std::string, DistilMesonFieldMatrix<ComplexD>> mfMultCache;
     std::map<std::string, DistilMesonFieldMatrix<ComplexD>> rhoRhoDiagMatCache;
     auto rhoRhoDiagKey = [&](const std::string &key, const unsigned int t)
     {
@@ -531,11 +653,6 @@ void TDtoKpiTree<FImpl>::execute(void)
     {
         return kmom + "_tKpi" + std::to_string(tKpi) + "_tD" + std::to_string(tD);
     };
-    auto mfMultKey = [&](const std::string &dmom, const std::string &kmom,
-                         const unsigned int tKpi, const unsigned int tD)
-    {
-        return dmom + "_" + kmom + "_tKpi" + std::to_string(tKpi) + "_tD" + std::to_string(tD);
-    };
     auto getRhoPhiMat = [&](const std::string &kmom, const unsigned int tKpi,
                             const unsigned int tD) -> const DistilMesonFieldMatrix<ComplexD> &
     {
@@ -554,24 +671,6 @@ void TDtoKpiTree<FImpl>::execute(void)
         }
         return it->second;
     };
-    auto getMFmult = [&](const std::string &dmom, const std::string &kmom,
-                         const unsigned int tKpi, const unsigned int tD) -> const DistilMesonFieldMatrix<ComplexD> &
-    {
-        const std::string key = mfMultKey(dmom, kmom, tKpi, tD);
-        auto it = mfMultCache.find(key);
-        if (it == mfMultCache.end())
-        {
-            const auto &RhoPhiMat = getRhoPhiMat(kmom, tKpi, tD);
-            startTimer("MF mult");
-            DistilMesonFieldMatrix<ComplexD> MFmult;
-            const auto &DMesonMat = getRhoRhoDiagMat(DGamma+"_p"+dmom, tD);
-            A2AContraction::mul(MFmult, RhoPhiMat, DMesonMat);
-            it = mfMultCache.emplace(key, std::move(MFmult)).first;
-            stopTimer("MF mult");
-        }
-        return it->second;
-    };
-
     struct TimeWork
     {
         unsigned int tKpii;
@@ -616,10 +715,19 @@ void TDtoKpiTree<FImpl>::execute(void)
         }
         return static_cast<unsigned int>(it - list.begin());
     };
-    for (auto &gp : gammas)
+    if (doKpi)
     {
-        g12Index.push_back(distinctIndex(g12s, gp.first));
-        g34Index.push_back(distinctIndex(g34s, gp.second));
+        for (auto &gp : gammas)
+        {
+            g12Index.push_back(distinctIndex(g12s, gp.first));
+            g34Index.push_back(distinctIndex(g34s, gp.second));
+        }
+    }
+    // the D->P current is a gamma12 on the same D-side colour matrix
+    std::vector<unsigned int> gDtoPIndex;
+    for (auto g : gammasDtoP)
+    {
+        gDtoPIndex.push_back(distinctIndex(g12s, g));
     }
     const unsigned int nG12 = g12s.size(), nG34 = g34s.size();
 
@@ -627,22 +735,30 @@ void TDtoKpiTree<FImpl>::execute(void)
     // (tD,tKpi,tH) and reused for all combinations:
     //   MKpiPhi(Kmom1, g34)       = sum_{d1,d2} tr_s[ conj(phi_l[d1]) (g34 phi_l[d2]) ] RhoRho(Kmom1)(d2,d1)
     //   MDPhi(dmom, Kmom2, g12)   = sum_{d1,d2} tr_s[ conj(phi_c[d2]) (g12 phi_l[d1]) ] MFmult(dmom,Kmom2)(d1,d2)
+    // The D->P three-point function is sum_x e^{i momH.x} tr_c MDPhi(dmom, momP, g).
     std::vector<std::string>                         kmom1List;
     std::vector<std::pair<std::string, std::string>> dK2List;
-    for (auto &dmom : Dmoms)
+    if (doKpi)
     {
-        for (auto &K : Kpimoms.at(dmom))
+        for (auto &dmom : Dmoms)
         {
-            if (std::find(kmom1List.begin(), kmom1List.end(), K[0]) == kmom1List.end())
+            for (auto &K : Kpimoms.at(dmom))
             {
-                kmom1List.push_back(K[0]);
-            }
-            std::pair<std::string, std::string> dK2(dmom, K[1]);
-            if (std::find(dK2List.begin(), dK2List.end(), dK2) == dK2List.end())
-            {
-                dK2List.push_back(dK2);
+                if (std::find(kmom1List.begin(), kmom1List.end(), K[0]) == kmom1List.end())
+                {
+                    kmom1List.push_back(K[0]);
+                }
+                std::pair<std::string, std::string> dK2(dmom, K[1]);
+                if (std::find(dK2List.begin(), dK2List.end(), dK2) == dK2List.end())
+                {
+                    dK2List.push_back(dK2);
+                }
             }
         }
+    }
+    else
+    {
+        dK2List = dPList;
     }
     auto kmom1Index = [&](const std::string &k)
     {
@@ -652,72 +768,198 @@ void TDtoKpiTree<FImpl>::execute(void)
     {
         return static_cast<unsigned int>(std::find(dK2List.begin(), dK2List.end(), std::make_pair(d, k)) - dK2List.begin());
     };
+    // distinct rho-phi momenta, the (momD,momRhoPhi) pairs using each, and the D momentum of each pair
+    std::vector<std::string>               k2List;
+    std::vector<std::vector<unsigned int>> k2Pairs;
+    std::vector<unsigned int>              dK2DIndex;
+    for (unsigned int pi = 0; pi < dK2List.size(); pi++)
+    {
+        const auto &dK2 = dK2List[pi];
+        unsigned int k2i = std::find(k2List.begin(), k2List.end(), dK2.second) - k2List.begin();
+        if (k2i == k2List.size())
+        {
+            k2List.push_back(dK2.second);
+            k2Pairs.emplace_back();
+        }
+        k2Pairs[k2i].push_back(pi);
+        dK2DIndex.push_back(std::find(Dmoms.begin(), Dmoms.end(), dK2.first) - Dmoms.begin());
+    }
     std::vector<ColourMatrixField> MKpiPhi(kmom1List.size()*nG34, ColourMatrixField(gridLD));
     std::vector<ColourMatrixField> MDPhi(dK2List.size()*nG12,     ColourMatrixField(gridLD));
     LOG(Message) << "Caching " << MKpiPhi.size() << " K-pi and " << MDPhi.size()
                  << " D colour matrices per (tD,tKpi,tH)" << std::endl;
 
-    // psi[c] = sum_r phi_l[r] M(r,c) as one GEMM, in column-major (BLAS) notation:
-    //   A_{x,r} = phi_l[r](x), M_{r,c}, Psi_{x,c} = (A M)_{x,c}
-    // x runs over all local site, spin and colour components; the field memory is copied
-    // as is, which is fine since all fields share the same layout
+    // D->P current phases e^{i momH.x} on the time slice (meson-field convention), one per (momD,momP)
+    std::vector<ComplexField> phaseH(dPList.size(), ComplexField(gridLD));
+    std::vector<unsigned int> dPdK2Index;
+    if (doDtoP)
+    {
+        startTimer("momentum phases");
+        const Complex imag(0.0, 1.0);
+        ComplexField  coor(gridLD);
+        for (unsigned int pdi = 0; pdi < dPList.size(); pdi++)
+        {
+            std::string      hmom = momHLabel(dPList[pdi].first, dPList[pdi].second);
+            std::vector<int> q    = momLabelToVec(hmom);
+            phaseH[pdi] = Zero();
+            for (unsigned int mu = 0; mu < q.size(); mu++)
+            {
+                LatticeCoordinate(coor, mu);
+                phaseH[pdi] = phaseH[pdi] + (static_cast<Real>(q[mu])/env().getDim(mu))*coor;
+            }
+            phaseH[pdi] = exp((Real)(2*M_PI)*imag*phaseH[pdi]);
+            dPdK2Index.push_back(dK2Index(dPList[pdi].first, dPList[pdi].second));
+        }
+        stopTimer("momentum phases");
+    }
+
+    // The D meson field only enters through the charm side:
+    //   MDPhi = sum_{d1,d2} conj(phi_c[d2]) g phi_l[d1] (R D)(d1,d2) = sum_e conj(chi_c[e]) g psi_l[e],
+    //   chi_c[e] = sum_d phi_c[d] conj(D(e,d)),   psi_l[e] = sum_d phi_l[d] R(d,e),
+    // with R = M(rho,phi) and D = M_D. chi_c is computed once per (tD,tH,momD) and psi_l once per
+    // (tKpi,tH,momRhoPhi), so a new D momentum costs one GEMM per (tD,tH) and no light-side GEMM.
+    //
+    // All vector sets are stored site-major, [x][e] with x = (site, spin, colour) and the dilution
+    // index e fastest, i.e. as column-major (nDil x blasK) matrices A^T:
+    //  - meson-field projection Psi = A M  <=>  Psi^T = M^T A^T, one GEMM;
+    //  - spin-colour block on each site, P(x)[sc][s'c'] = sum_e conj(A(x)[sc][e]) Psi(x)[s'c'][e]
+    //    = (A(x)^H Psi(x))[sc][s'c'], one GEMM batched over the local sites, where A(x), Psi(x)
+    //    are the contiguous (nDil x 12) blocks of site x.
+    // Then res[i] = sum_{s,s'} g_i[s][s'] P[s][s'] = tr_s[ g_i P^T_s ] for all gammas g_i,
+    // with P^T_s transposed in spin only.
     typedef typename FermionField::scalar_type   BlasScalar;
     typedef typename FermionField::scalar_object BlasSite;
-    const int64_t blasK = gridLD->lSites()*static_cast<int64_t>(sizeof(BlasSite)/sizeof(BlasScalar));
-    const size_t  blockSize = static_cast<size_t>(nDil)*nDil;
-    deviceVector<BlasScalar>   blasA(blasK*nDil), blasPsi(blasK*nDil), blasM(blockSize);
-    deviceVector<BlasScalar *> blasAd(1), blasMd(1), blasPsid(1);
-    BlasScalar *blasAh = &blasA[0], *blasPsih = &blasPsi[0], *blasMh = &blasM[0];
-    acceleratorPut(blasAd[0], blasAh);
-    acceleratorPut(blasMd[0], blasMh);
-    acceleratorPut(blasPsid[0], blasPsih);
+    typedef typename PropagatorField::scalar_object PropSite;
+    const int     nSC        = Ns*Nc;
+    const int     nSimd      = gridLD->Nsimd();
+    const int64_t nOsites    = gridLD->oSites();
+    const int64_t nSites     = gridLD->lSites();
+    const int64_t blasK      = nSites*nSC;
+    const size_t  blockSize  = static_cast<size_t>(nDil)*nDil;
+    const size_t  fieldsSize = static_cast<size_t>(blasK)*nDil;
+    LOG(Message) << "BLAS buffers: " << 2 + Dmoms.size() << " x " << fieldsSize*sizeof(BlasScalar)/1024./1024./1024.
+                 << " GB (phi_l, psi and one chi_c per D momentum)" << std::endl;
+    deviceVector<BlasScalar> blasPhiL(fieldsSize), blasPsi(fieldsSize), blasM(blockSize), blasP(nSites*nSC*nSC);
+    std::vector<deviceVector<BlasScalar>> blasChi(Dmoms.size());
+    for (auto &chi : blasChi)
+    {
+        chi.resize(fieldsSize);
+    }
+    BlasScalar *blasPhiLh = &blasPhiL[0], *blasPsih = &blasPsi[0], *blasMh = &blasM[0], *blasPh = &blasP[0];
+    // pointer lists: n matrices starting at base, base + stride, ...
+    auto makePtrs = [](deviceVector<BlasScalar *> &ptrs, BlasScalar *base, const int64_t n, const int64_t stride)
+    {
+        std::vector<BlasScalar *> host(n);
+        for (int64_t i = 0; i < n; i++)
+        {
+            host[i] = base + i*stride;
+        }
+        ptrs.resize(n);
+        acceleratorCopyToDevice((void *)host.data(), (void *)&ptrs[0], n*sizeof(BlasScalar *));
+    };
+    const int64_t siteStride = static_cast<int64_t>(nSC)*nDil;
+    deviceVector<BlasScalar *> dPtrM, dPtrPhiL, dPtrPsi, sPtrPhiL, sPtrPsi, sPtrP;
+    std::vector<deviceVector<BlasScalar *>> dPtrChi(Dmoms.size()), sPtrChi(Dmoms.size());
+    makePtrs(dPtrM,    blasMh,    1, 0);
+    makePtrs(dPtrPhiL, blasPhiLh, 1, 0);
+    makePtrs(dPtrPsi,  blasPsih,  1, 0);
+    makePtrs(sPtrPhiL, blasPhiLh, nSites, siteStride);
+    makePtrs(sPtrPsi,  blasPsih,  nSites, siteStride);
+    makePtrs(sPtrP,    blasPh,    nSites, nSC*nSC);
+    for (unsigned int pDi = 0; pDi < Dmoms.size(); pDi++)
+    {
+        makePtrs(dPtrChi[pDi], &blasChi[pDi][0], 1, 0);
+        makePtrs(sPtrChi[pDi], &blasChi[pDi][0], nSites, siteStride);
+    }
     std::vector<BlasScalar> hostM(blockSize);
     GridBLAS BLAS;
-    auto packField = [&](const FermionField &field, BlasScalar *dst)
+    // Grid fields -> site-major buffer, site = osite*nSimd + lane
+    auto packSiteMajor = [&](const std::vector<FermionField> &fields, BlasScalar *dst)
     {
-        autoView(field_v, field, AcceleratorRead);
-        acceleratorCopyDeviceToDevice((void *)&field_v[0], (void *)dst, sizeof(BlasSite)*gridLD->lSites());
-    };
-    auto unpackField = [&](BlasScalar *src, FermionField &field)
-    {
-        autoView(field_v, field, AcceleratorWrite);
-        acceleratorCopyDeviceToDevice((void *)src, (void *)&field_v[0], sizeof(BlasSite)*gridLD->lSites());
-    };
-    auto computePsi = [&](const DistilMesonFieldMatrix<ComplexD> &M)
-    {
-        for (int c = 0; c < nDil; c++)
-        for (int r = 0; r < nDil; r++)
+        const int nd = nDil, ns = nSimd, nsc = nSC;
+        for (int e = 0; e < nDil; e++)
         {
-            hostM[r + c*nDil] = BlasScalar(M(r,c).real(), M(r,c).imag());
+            autoView(f_v, fields[e], AcceleratorRead);
+            accelerator_for(os, nOsites, 1, {
+                for (int l = 0; l < ns; l++)
+                {
+                    BlasSite site = extractLane(l, f_v[os]);
+                    for (int s = 0; s < Ns; s++)
+                    for (int c = 0; c < Nc; c++)
+                    {
+                        dst[((os*ns + l)*nsc + s*Nc + c)*nd + e] = site()(s)(c);
+                    }
+                }
+            });
         }
+    };
+    // per-site P (column-major 12 x 12) -> spin-transposed spin-colour matrix field
+    auto unpackSpinTransposed = [&](const BlasScalar *src, PropagatorField &prop)
+    {
+        const int ns = nSimd, nsc = nSC;
+        autoView(p_v, prop, AcceleratorWrite);
+        accelerator_for(os, nOsites, 1, {
+            for (int l = 0; l < ns; l++)
+            {
+                PropSite site;
+                const BlasScalar *P = src + (os*ns + l)*nsc*nsc;
+                for (int s = 0; s < Ns; s++)
+                for (int sp = 0; sp < Ns; sp++)
+                for (int c = 0; c < Nc; c++)
+                for (int cp = 0; cp < Nc; cp++)
+                {
+                    site()(sp,s)(c,cp) = P[(s*Nc + c) + nsc*(sp*Nc + cp)];
+                }
+                insertLane(l, p_v[os], site);
+            }
+        });
+    };
+    // dst^T = Mh src^T with Mh = hostM (column-major nDil x nDil)
+    auto project = [&](deviceVector<BlasScalar *> &src, deviceVector<BlasScalar *> &dst)
+    {
         acceleratorCopyToDevice((void *)hostM.data(), (void *)blasMh, blockSize*sizeof(BlasScalar));
         BLAS.gemmBatched(GridBLAS_OP_N, GridBLAS_OP_N,
-                         static_cast<int>(blasK), nDil, nDil,
+                         nDil, static_cast<int>(blasK), nDil,
                          BlasScalar(1.0),
-                         blasAd,
-                         blasMd,
+                         dPtrM,
+                         src,
                          BlasScalar(0.0),
-                         blasPsid);
+                         dst);
         BLAS.synchronise();
-        for (int c = 0; c < nDil; c++)
-        {
-            unpackField(blasPsih + c*blasK, psiSlices[c]);
-        }
     };
-    // res[i] = sum_c tr_s[ outerProductC(a[c], g_i psi[c]) ] for all gammas g_i at once,
-    // with outerProductC(l, r) = conj(l)*r. The spin-colour block
-    //   P[s][s'] = sum_c outerProductC(a[c], psi[c])[s][s']
-    // is built once, then res[i] = sum_{s,s'} g_i[s][s'] P[s][s'] = tr_s[ g_i P^T_s ],
-    // with P^T_s transposed in spin only
-    auto colourContract = [&](ColourMatrixField *res, const std::vector<FermionField> &a,
+    // psi_l = phi_l M, i.e. Mh(e,r) = M(r,e)
+    auto computePsi = [&](const DistilMesonFieldMatrix<ComplexD> &M)
+    {
+        for (int r = 0; r < nDil; r++)
+        for (int e = 0; e < nDil; e++)
+        {
+            hostM[e + r*nDil] = BlasScalar(M(r,e).real(), M(r,e).imag());
+        }
+        project(dPtrPhiL, dPtrPsi);
+    };
+    // chi_c = phi_c D^dagger, i.e. Mh(e,d) = conj(D(e,d)); phi_c is staged in blasPsi
+    auto computeChi = [&](const DistilMesonFieldMatrix<ComplexD> &D, const unsigned int pDi)
+    {
+        for (int d = 0; d < nDil; d++)
+        for (int e = 0; e < nDil; e++)
+        {
+            hostM[e + d*nDil] = BlasScalar(D(e,d).real(), -D(e,d).imag());
+        }
+        project(dPtrPsi, dPtrChi[pDi]);
+    };
+    // res[i] = tr_s[ g_i P^T_s ] with P(x) = A(x)^H Psi(x)
+    auto colourContract = [&](ColourMatrixField *res, deviceVector<BlasScalar *> &a,
                               const std::vector<Gamma::Algebra> &gs)
     {
-        prop3dtmp = Zero();
-        for (int c = 0; c < nDil; c++)
-        {
-            prop3dtmp += outerProductC(a[c], psiSlices[c]);
-        }
-        prop3dtmpT = TransposeIndex<SpinIndex>(prop3dtmp);
+        BLAS.gemmBatched(GridBLAS_OP_C, GridBLAS_OP_N,
+                         nSC, nSC, nDil,
+                         BlasScalar(1.0),
+                         a,
+                         sPtrPsi,
+                         BlasScalar(0.0),
+                         sPtrP);
+        BLAS.synchronise();
+        unpackSpinTransposed(blasPh, prop3dtmpT);
         for (unsigned int gi = 0; gi < gs.size(); gi++)
         {
             prop3dtmp = Gamma(gs[gi])*prop3dtmpT;
@@ -773,6 +1015,15 @@ void TDtoKpiTree<FImpl>::execute(void)
             stopTimer("phi_c I/O");
             charmReads++;
 
+            // chi_c for every D momentum, reused for all tKpi
+            startTimer("computation chi_c");
+            packSiteMajor(charmSlices, blasPsih);
+            for (unsigned int pDi = 0; pDi < Dmoms.size(); pDi++)
+            {
+                computeChi(getRhoRhoDiagMat(DGamma+"_p"+Dmoms[pDi], tD), pDi);
+            }
+            stopTimer("computation chi_c");
+
             ScidacReader lightReader;
             int lightSourceOffset = -1;
 
@@ -794,21 +1045,21 @@ void TDtoKpiTree<FImpl>::execute(void)
                 lightReads++;
 
                 startTimer("computation contractPhis Tree");
-                for (int id = 0; id < nDil; ++id)
-                {
-                    packField(lightSlices[id], blasAh + id*blasK);
-                }
+                packSiteMajor(lightSlices, blasPhiLh);
                 //   contract 2xphi_l with Kpi(rho,rho)
                 for (unsigned int k1i = 0; k1i < kmom1List.size(); k1i++)
                 {
                     computePsi(getRhoRhoDiagMat(RhoRhoGamma+"_p"+kmom1List[k1i], tKpi));
-                    colourContract(&MKpiPhi[k1i*nG34], lightSlices, g34s);
+                    colourContract(&MKpiPhi[k1i*nG34], sPtrPhiL, g34s);
                 }
-                // & contract phi_l, phi_c, DMesonMF
-                for (unsigned int pi = 0; pi < dK2List.size(); pi++)
+                // & contract psi_l = phi_l M(rho,phi) with chi_c of every D momentum
+                for (unsigned int k2i = 0; k2i < k2List.size(); k2i++)
                 {
-                    computePsi(getMFmult(dK2List[pi].first, dK2List[pi].second, tKpi, tD));
-                    colourContract(&MDPhi[pi*nG12], charmSlices, g12s);
+                    computePsi(getRhoPhiMat(k2List[k2i], tKpi, tD));
+                    for (auto pi : k2Pairs[k2i])
+                    {
+                        colourContract(&MDPhi[pi*nG12], sPtrChi[dK2DIndex[pi]], g12s);
+                    }
                 }
                 stopTimer("computation contractPhis Tree");
 
@@ -816,7 +1067,8 @@ void TDtoKpiTree<FImpl>::execute(void)
                 startTimer("final contraction");
                 unsigned int rdx = tDi*tKpis.size() + tKpii;
                 unsigned int tdx = rdx*nMoms*gammas.size();
-                for (unsigned int ddx = 0; ddx < Dmoms.size(); ddx++)
+                const unsigned int nKpiDmoms = doKpi ? Dmoms.size() : 0;
+                for (unsigned int ddx = 0; ddx < nKpiDmoms; ddx++)
                 {
                     const std::string &dmom = Dmoms[ddx];
                     const auto &Kmoms = Kpimoms.at(dmom);
@@ -840,6 +1092,19 @@ void TDtoKpiTree<FImpl>::execute(void)
                         }
                     }
                 }
+                // D->P: same D-side colour matrix, colour traced and projected on momH
+                unsigned int pdx = rdx*nDtoP;
+                for (unsigned int pdi = 0; pdi < dPList.size(); pdi++)
+                {
+                    const unsigned int pi = dPdK2Index[pdi];
+                    for (unsigned int gdi = 0; gdi < gammasDtoP.size(); gdi++)
+                    {
+                        MColour = phaseH[pdi]*traceColour(MDPhi[pi*nG12 + gDtoPIndex[gdi]]);
+                        Dresults[pdx].corr[tHi] = TensorRemove(rankSum(MColour));
+
+                        pdx++;
+                    }
+                }
                 stopTimer("final contraction");
             }
             if (lightSourceOffset >= 0)
@@ -855,7 +1120,7 @@ void TDtoKpiTree<FImpl>::execute(void)
     LOG(Message) << "Perambulator I/O summary on this temporal partition: charm reads = " << charmReads
                  << ", light reads = " << lightReads << ", skipped tH = " << skippedTH << std::endl;
     // each rank holds the partial sums over its own sub-volume (zero for the other timeslices)
-    auto mergeResultCorr = [&](std::vector<Result> &results)
+    auto mergeResultCorr = [&](auto &results)
     {
         startTimer("result time merge");
         for (auto &result : results)
@@ -870,16 +1135,26 @@ void TDtoKpiTree<FImpl>::execute(void)
     LOG(Message) << "Merging results over all ranks (waits for every temporal partition to finish)" << std::endl;
     mergeResultCorr(Sresults);
     mergeResultCorr(Rresults);
+    mergeResultCorr(Dresults);
     LOG(Message) << "Result merge done" << std::endl;
 
     startTimer("results io");
     LOG(Message) << "Writing results to " << par().output << std::endl;
-    saveResult(par().output+"_singlet", "DtoKpiTreeSinglet", Sresults);
-    auto &Sout = envGet(HadronsSerializable, getName()+"_singlet");
-    Sout = Sresults;
-    saveResult(par().output+"_rearranged", "DtoKpiTreeRearranged", Rresults);
-    auto &Rout = envGet(HadronsSerializable, getName()+"_rearranged");
-    Rout = Rresults;
+    if (doKpi)
+    {
+        saveResult(par().output+"_singlet", "DtoKpiTreeSinglet", Sresults);
+        auto &Sout = envGet(HadronsSerializable, getName()+"_singlet");
+        Sout = Sresults;
+        saveResult(par().output+"_rearranged", "DtoKpiTreeRearranged", Rresults);
+        auto &Rout = envGet(HadronsSerializable, getName()+"_rearranged");
+        Rout = Rresults;
+    }
+    if (doDtoP)
+    {
+        saveResult(par().output+"_DtoP", "DtoPThreePt", Dresults);
+        auto &Dout = envGet(HadronsSerializable, getName()+"_DtoP");
+        Dout = Dresults;
+    }
     stopTimer("results io");
 }
 
