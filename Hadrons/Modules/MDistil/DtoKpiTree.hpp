@@ -43,6 +43,8 @@ BEGIN_HADRONS_NAMESPACE
  *  D(t=tD)        J(t)            P(tKpi)                               *
  *                                                                       *
  *  Dresults : sum_x e^{i momH.x} tr[ conj(phi_c) g phi_l ... ]          *
+ *             with g = g5 Gamma for the physical current cbar Gamma q   *
+ *             (g5-hermiticity of the backward charm line)               *
  *             with momH = -(momD + momP), i.e. all momentum labels      *
  *             (meson-field convention e^{ipx}) sum to zero              *
  *                                                                       *
@@ -72,7 +74,7 @@ public:
                                     std::string,               momHw,           // momentum injected into Hw
                                     std::vector<std::string>,  momsD,           // list of momenta of incoming D meson
                                     std::vector<std::string>,  momsKpi,         // list of possible momenta of final states (if empty, will assume all up to P^2=4
-                                    std::string,               gammasDtoP,      // space-separated gammas of the D->P current (empty: no D->P output); P momenta = rho-phi momenta of the K-pi list
+                                    std::string,               gammasDtoP,      // space-separated gammas of the D->P current (empty: no D->P output); P momenta = all 33 with P^2 <= 4, current projected on momH = -(momD+momP)
                                     int,                       skipKpi,         // only compute the D->P output (1) or also the K-pi outputs (0)
                                    );
 };
@@ -287,7 +289,9 @@ void TDtoKpiTree<FImpl>::execute(void)
         LOG(Message) << "Will calculate " << Kpims.size() << " K-pi final state combinations for D meson momentum = " + dmom << std::endl;
     }
 
-    // D->P: the P is the rho-phi meson field, at every rho-phi momentum of the K-pi list
+    // D->P: the P is the rho-phi meson field at every momentum with P^2 <= 4 (all components in [-2,2]),
+    // for every D momentum; the current is projected on the fly onto momH = -(momD + momP), which
+    // needs no meson field and is therefore not restricted to P^2 <= 4
     const bool doKpi  = (par().skipKpi == 0);
     std::vector<Gamma::Algebra> gammasDtoP;
     if (!par().gammasDtoP.empty())
@@ -302,15 +306,21 @@ void TDtoKpiTree<FImpl>::execute(void)
     std::vector<std::pair<std::string, std::string>> dPList;
     if (doDtoP)
     {
+        std::vector<std::string> Pmoms;
+        for (int i = -2; i <= 2; i++)
+        for (int j = -2; j <= 2; j++)
+        for (int k = -2; k <= 2; k++)
+        {
+            if (i*i + j*j + k*k <= 4)
+            {
+                Pmoms.push_back(std::to_string(i) + "_" + std::to_string(j) + "_" + std::to_string(k));
+            }
+        }
         for (auto &dmom : Dmoms)
         {
-            for (auto &K : Kpimoms.at(dmom))
+            for (auto &pmom : Pmoms)
             {
-                std::pair<std::string, std::string> dP(dmom, K[1]);
-                if (std::find(dPList.begin(), dPList.end(), dP) == dPList.end())
-                {
-                    dPList.push_back(dP);
-                }
+                dPList.push_back(std::make_pair(dmom, pmom));
             }
         }
         LOG(Message) << "Will calculate " << dPList.size() << " D->P momentum combinations for "
@@ -756,9 +766,13 @@ void TDtoKpiTree<FImpl>::execute(void)
             }
         }
     }
-    else
+    // D->P pairs not already used by K-pi
+    for (auto &dP : dPList)
     {
-        dK2List = dPList;
+        if (std::find(dK2List.begin(), dK2List.end(), dP) == dK2List.end())
+        {
+            dK2List.push_back(dP);
+        }
     }
     auto kmom1Index = [&](const std::string &k)
     {
