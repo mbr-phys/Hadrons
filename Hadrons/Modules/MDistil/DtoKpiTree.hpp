@@ -198,8 +198,6 @@ void TDtoKpiTree<FImpl>::execute(void)
     // general grid setup
     GridCartesian * gridHD = envGetGrid(FermionField);
     GridCartesian * gridLD = envGetSliceGrid(FermionField,gridHD->Nd() -1);
-    const int Ntlocal{gridHD->LocalDimensions()[Tdir]};
-    const int Ntfirst{gridHD->LocalStarts()[Tdir]};
     int nT=env().getDim(Tdir);
 
     std::vector<std::string> Dmoms, Kpilist;
@@ -616,9 +614,24 @@ void TDtoKpiTree<FImpl>::execute(void)
             currentSourceOffset = 0;
         }
 
-        for (int i = 0; i < (sourceOffset - currentSourceOffset) * nDil; ++i)
+        // jump to the first record of this source instead of skipping record by record (six small
+        // reads per record); fall back to skipping if the record cannot be located
+        if (sourceOffset > currentSourceOffset)
         {
-            reader.skipScidacFieldRecord();
+            const uint64_t target = static_cast<uint64_t>(sourceOffset) * nDil;
+            if (DistillationVectorsIo::seekFieldRecord(reader, target))
+            {
+                LOG(Message) << "Positioned at field record " << target << " of " << filename << std::endl;
+            }
+            else
+            {
+                LOG(Warning) << "Could not locate field record " << target << " of " << filename
+                             << "; skipping records instead" << std::endl;
+                for (int i = 0; i < (sourceOffset - currentSourceOffset) * nDil; ++i)
+                {
+                    reader.skipScidacFieldRecord();
+                }
+            }
         }
 
         for (int id = 0; id < nDil; ++id)
@@ -798,10 +811,14 @@ void TDtoKpiTree<FImpl>::execute(void)
         k2Pairs[k2i].push_back(pi);
         dK2DIndex.push_back(std::find(Dmoms.begin(), Dmoms.end(), dK2.first) - Dmoms.begin());
     }
+    // MKpiPhi is cached for all K-pi momenta. MDPhi only holds one (momD,momRhoPhi) pair at a time:
+    // every result entry needs a single pair, so all entries of a pair are finished as soon as its
+    // colour matrices are computed (pairEntries below), and MDPhi does not grow with the D momenta.
     std::vector<ColourMatrixField> MKpiPhi(kmom1List.size()*nG34, ColourMatrixField(gridLD));
-    std::vector<ColourMatrixField> MDPhi(dK2List.size()*nG12,     ColourMatrixField(gridLD));
-    LOG(Message) << "Caching " << MKpiPhi.size() << " K-pi and " << MDPhi.size()
-                 << " D colour matrices per (tD,tKpi,tH)" << std::endl;
+    std::vector<ColourMatrixField> MDPhi(nG12,                    ColourMatrixField(gridLD));
+    LOG(Message) << "Caching " << MKpiPhi.size() << " K-pi colour matrices per (tD,tKpi,tH); "
+                 << MDPhi.size() << " D colour matrices, reused for each of the " << dK2List.size()
+                 << " (momD,momRhoPhi) pairs" << std::endl;
 
     // D->P current phases e^{i momH.x} on the time slice (meson-field convention), one per (momD,momP)
     std::vector<ComplexField> phaseH(dPList.size(), ComplexField(gridLD));
@@ -825,6 +842,48 @@ void TDtoKpiTree<FImpl>::execute(void)
             dPdK2Index.push_back(dK2Index(dPList[pdi].first, dPList[pdi].second));
         }
         stopTimer("momentum phases");
+    }
+
+    // Result entries fed by each (momD,momRhoPhi) pair, with their offsets inside one (tD,tKpi)
+    // block of the result vectors; the offsets enumerate the entries in output order, so the
+    // output layout is unchanged.
+    struct KpiEntry
+    {
+        unsigned int offset, k1i, sdx;
+    };
+    struct DtoPEntry
+    {
+        unsigned int offset, pdi, gdi;
+    };
+    std::vector<std::vector<KpiEntry>>  kpiPairEntries(dK2List.size());
+    std::vector<std::vector<DtoPEntry>> dtopPairEntries(dK2List.size());
+    if (doKpi)
+    {
+        unsigned int offset = 0;
+        for (auto &dmom : Dmoms)
+        {
+            for (auto &K : Kpimoms.at(dmom))
+            {
+                const unsigned int k1i = kmom1Index(K[0]);
+                const unsigned int pi  = dK2Index(dmom, K[1]);
+                for (unsigned int sdx = 0; sdx < gammas.size(); sdx++)
+                {
+                    kpiPairEntries[pi].push_back({offset, k1i, sdx});
+                    offset++;
+                }
+            }
+        }
+        if (offset != nMoms*gammas.size())
+        {
+            HADRONS_ERROR(Size, "K-pi pair entries do not cover the result block");
+        }
+    }
+    for (unsigned int pdi = 0; pdi < dPList.size(); pdi++)
+    {
+        for (unsigned int gdi = 0; gdi < gammasDtoP.size(); gdi++)
+        {
+            dtopPairEntries[dPdK2Index[pdi]].push_back({pdi*static_cast<unsigned int>(gammasDtoP.size()) + gdi, pdi, gdi});
+        }
     }
 
     // The D meson field only enters through the charm side:
@@ -981,14 +1040,70 @@ void TDtoKpiTree<FImpl>::execute(void)
         }
     };
 
+    // Balanced tH assignment. Every time partition is an independent 3D sub-communicator that reads
+    // its tH from the per-tH perambulator files, and the results are summed over all ranks at the
+    // end, so any partition may process any tH as long as each tH is processed by exactly one.
+    // The cost of a tH is its perambulator I/O: one light read per (tD,tKpi) that needs it plus one
+    // charm read per tD with any light read. Weights are the measured read times (0.1 s units).
+    // The assignment is greedy (most expensive tH first, to the least-loaded partition, ties to the
+    // lower tH and the lower partition) and is computed identically on every rank.
+    const int     nTPart     = gridHD->_processors[Tdir];
+    const int     myTPart    = gridHD->_processor_coor[Tdir];
+    const int64_t lightCost  = 184;
+    const int64_t charmCost  = 107;
+    std::vector<int64_t> tHCost(nT, 0);
+    for (int t = 0; t < nT; t++)
+    {
+        for (auto tD : tDs)
+        {
+            int64_t nLight = 0;
+            for (auto tKpi : tKpis)
+            {
+                int tHi;
+                nLight += getTHIndex(static_cast<int>(tD), static_cast<int>(tKpi), t, tHi) ? 1 : 0;
+            }
+            tHCost[t] += (nLight > 0) ? (nLight*lightCost + charmCost) : 0;
+        }
+    }
+    std::vector<int> tHOrder(nT);
+    std::iota(tHOrder.begin(), tHOrder.end(), 0);
+    std::stable_sort(tHOrder.begin(), tHOrder.end(),
+                     [&](const int a, const int b) { return tHCost[a] > tHCost[b]; });
+    std::vector<int64_t>          partLoad(nTPart, 0);
+    std::vector<std::vector<int>> partTHs(nTPart);
+    unsigned int                  idleTH = 0;
+    for (auto t : tHOrder)
+    {
+        if (tHCost[t] == 0)
+        {
+            idleTH++;
+            continue;
+        }
+        const int p = static_cast<int>(std::min_element(partLoad.begin(), partLoad.end()) - partLoad.begin());
+        partLoad[p] += tHCost[t];
+        partTHs[p].push_back(t);
+    }
+    for (int p = 0; p < nTPart; p++)
+    {
+        std::sort(partTHs[p].begin(), partTHs[p].end());
+        std::stringstream ss;
+        for (auto t : partTHs[p])
+        {
+            ss << " " << t;
+        }
+        LOG(Message) << "Time partition " << p << ": estimated perambulator I/O " << partLoad[p]/10. << " s, tH ="
+                     << ss.str() << std::endl;
+    }
+    LOG(Message) << idleTH << " tH need no contractions and are not assigned" << std::endl;
+    const std::vector<int> &myTHs = partTHs[myTPart];
+
     unsigned int charmReads = 0;
     unsigned int lightReads = 0;
     unsigned int skippedTH  = 0;
 
-    int tH;
-    for (int t = 0; t < Ntlocal; t++)
+    startTimer("tH loop");
+    for (const int tH : myTHs)
     {
-        tH = t + Ntfirst;
         ScidacReader charmReader;
         int charmSourceOffset = -1;
         const std::string charmFilename = par().vectorStemC + "." + std::to_string(vm().getTrajectory()) + "/t" +
@@ -1066,60 +1181,46 @@ void TDtoKpiTree<FImpl>::execute(void)
                     computePsi(getRhoRhoDiagMat(RhoRhoGamma+"_p"+kmom1List[k1i], tKpi));
                     colourContract(&MKpiPhi[k1i*nG34], sPtrPhiL, g34s);
                 }
-                // & contract psi_l = phi_l M(rho,phi) with chi_c of every D momentum
-                for (unsigned int k2i = 0; k2i < k2List.size(); k2i++)
-                {
-                    computePsi(getRhoPhiMat(k2List[k2i], tKpi, tD));
-                    for (auto pi : k2Pairs[k2i])
-                    {
-                        colourContract(&MDPhi[pi*nG12], sPtrChi[dK2DIndex[pi]], g12s);
-                    }
-                }
                 stopTimer("computation contractPhis Tree");
 
-                // rank-local sums, merged over all ranks at the end
-                startTimer("final contraction");
-                unsigned int rdx = tDi*tKpis.size() + tKpii;
-                unsigned int tdx = rdx*nMoms*gammas.size();
-                const unsigned int nKpiDmoms = doKpi ? Dmoms.size() : 0;
-                for (unsigned int ddx = 0; ddx < nKpiDmoms; ddx++)
+                // & contract psi_l = phi_l M(rho,phi) with chi_c of every D momentum; each pair's
+                // results are finished before MDPhi is overwritten by the next pair
+                // (rank-local sums, merged over all ranks at the end)
+                const unsigned int rdx = tDi*tKpis.size() + tKpii;
+                const unsigned int tdx = rdx*nMoms*gammas.size();
+                const unsigned int pdx = rdx*nDtoP;
+                for (unsigned int k2i = 0; k2i < k2List.size(); k2i++)
                 {
-                    const std::string &dmom = Dmoms[ddx];
-                    const auto &Kmoms = Kpimoms.at(dmom);
-
-                    for (unsigned int kdx = 0; kdx < Kmoms.size(); kdx++)
+                    startTimer("computation contractPhis Tree");
+                    computePsi(getRhoPhiMat(k2List[k2i], tKpi, tD));
+                    stopTimer("computation contractPhis Tree");
+                    for (auto pi : k2Pairs[k2i])
                     {
-                        const unsigned int k1i = kmom1Index(Kmoms[kdx][0]);
-                        const unsigned int pi  = dK2Index(dmom, Kmoms[kdx][1]);
-                        for (unsigned int sdx = 0; sdx < gammas.size(); sdx++)
+                        startTimer("computation contractPhis Tree");
+                        colourContract(MDPhi.data(), sPtrChi[dK2DIndex[pi]], g12s);
+                        stopTimer("computation contractPhis Tree");
+
+                        startTimer("final contraction");
+                        for (const auto &e : kpiPairEntries[pi])
                         {
-                            const auto &MK = MKpiPhi[k1i*nG34 + g34Index[sdx]];
-                            const auto &MD = MDPhi[pi*nG12 + g12Index[sdx]];
+                            const auto &MK = MKpiPhi[e.k1i*nG34 + g34Index[e.sdx]];
+                            const auto &MD = MDPhi[g12Index[e.sdx]];
 
                             MColour = traceColour(MD)*traceColour(MK);
-                            Sresults[tdx].corr[tHi] = TensorRemove(rankSum(MColour));
+                            Sresults[tdx + e.offset].corr[tHi] = TensorRemove(rankSum(MColour));
 
                             MColour = traceColour(MD*MK);
-                            Rresults[tdx].corr[tHi] = TensorRemove(rankSum(MColour));
-
-                            tdx++;
+                            Rresults[tdx + e.offset].corr[tHi] = TensorRemove(rankSum(MColour));
                         }
+                        // D->P: same D-side colour matrix, colour traced and projected on momH
+                        for (const auto &e : dtopPairEntries[pi])
+                        {
+                            MColour = phaseH[e.pdi]*traceColour(MDPhi[gDtoPIndex[e.gdi]]);
+                            Dresults[pdx + e.offset].corr[tHi] = TensorRemove(rankSum(MColour));
+                        }
+                        stopTimer("final contraction");
                     }
                 }
-                // D->P: same D-side colour matrix, colour traced and projected on momH
-                unsigned int pdx = rdx*nDtoP;
-                for (unsigned int pdi = 0; pdi < dPList.size(); pdi++)
-                {
-                    const unsigned int pi = dPdK2Index[pdi];
-                    for (unsigned int gdi = 0; gdi < gammasDtoP.size(); gdi++)
-                    {
-                        MColour = phaseH[pdi]*traceColour(MDPhi[pi*nG12 + gDtoPIndex[gdi]]);
-                        Dresults[pdx].corr[tHi] = TensorRemove(rankSum(MColour));
-
-                        pdx++;
-                    }
-                }
-                stopTimer("final contraction");
             }
             if (lightSourceOffset >= 0)
             {
@@ -1146,11 +1247,45 @@ void TDtoKpiTree<FImpl>::execute(void)
         }
         stopTimer("result time merge");
     };
+    stopTimer("tH loop");
     LOG(Message) << "Merging results over all ranks (waits for every temporal partition to finish)" << std::endl;
     mergeResultCorr(Sresults);
     mergeResultCorr(Rresults);
     mergeResultCorr(Dresults);
     LOG(Message) << "Result merge done" << std::endl;
+
+    // per-rank load summary, gathered to the boss so that it is logged without --debug-stdout
+    {
+        const std::vector<std::string> statNames = {"tH loop", "phi_l I/O", "phi_c I/O", "computation chi_c",
+                                                    "computation contractPhis Tree", "final contraction",
+                                                    "result time merge"};
+        const int nStat  = static_cast<int>(statNames.size()) + 3;
+        const int nRanks = gridHD->ProcessorCount();
+        const int myRank = gridHD->ThisRank();
+        std::vector<RealD> stats(static_cast<size_t>(nRanks)*nStat, 0.);
+        RealD *mine = &stats[static_cast<size_t>(myRank)*nStat];
+        mine[0] = myTPart;
+        mine[1] = lightReads;
+        mine[2] = charmReads;
+        for (unsigned int i = 0; i < statNames.size(); i++)
+        {
+            mine[3 + i] = getDTimer(statNames[i])*1.0e-6;
+        }
+        gridHD->GlobalSumVector(stats.data(), static_cast<int>(stats.size()));
+        LOG(Message) << "Per-rank summary (s): rank tPart lightReads charmReads tHloop phi_l(s/read) phi_c "
+                     << "chi_c contractPhis final merge" << std::endl;
+        for (int r = 0; r < nRanks; r++)
+        {
+            const RealD *s = &stats[static_cast<size_t>(r)*nStat];
+            std::stringstream ss;
+            ss << std::fixed << std::setprecision(1)
+               << r << " " << static_cast<int>(s[0]) << " " << static_cast<int>(s[1]) << " "
+               << static_cast<int>(s[2]) << " " << s[3] << " " << s[4] << "("
+               << ((s[1] > 0) ? s[4]/s[1] : 0.) << ") " << s[5] << " " << s[6] << " " << s[7] << " "
+               << s[8] << " " << s[9];
+            LOG(Message) << "  " << ss.str() << std::endl;
+        }
+    }
 
     startTimer("results io");
     LOG(Message) << "Writing results to " << par().output << std::endl;

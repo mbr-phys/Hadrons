@@ -31,6 +31,9 @@
 
 #include <Hadrons/Global.hpp>
 #include <Hadrons/Environment.hpp>
+#include <cstdio>
+#include <cstring>
+#include <unistd.h>
 
 BEGIN_HADRONS_NAMESPACE
 
@@ -128,8 +131,124 @@ public:
                          const int nDL,
                          const int nDS, 
                          const int nDT, 
-                         const int componentIndex, 
+                         const int componentIndex,
                          const int skip);
+    // Position an open reader at the start of SciDAC field record k (counted from 0) of its file,
+    // so that the next readScidacFieldRecord reads record k. Skipping records with
+    // skipScidacFieldRecord costs six small reads per record (one per LIME header), which on Lustre
+    // can cost as much as reading the record. Here the records are located with a few windowed
+    // reads instead: the record stride is measured from records 0 and 1, and record k is searched
+    // for in a window around format0 + k*stride (record sizes drift by a few bytes, because the
+    // XML metadata lengths vary). Returns false, with the reader untouched, if record k is not
+    // found; the caller should then skip records as before. Callers must still check the index
+    // of the record they read.
+    static inline bool seekFieldRecord(ScidacReader &reader, const uint64_t k)
+    {
+        const uint32_t      limeMagic  = 0x456789ab;
+        const std::string   formatType = "grid-format";
+        const int64_t       hdrBytes   = 144;
+        const int64_t       window     = 64*1024;
+        const int           fd         = fileno(reader.File);
+        std::vector<char>   buf;
+
+        auto readAt = [&](const int64_t offset, const int64_t n)
+        {
+            buf.assign(n, 0);
+            int64_t got = 0;
+            while (got < n)
+            {
+                const ssize_t r = pread(fd, buf.data() + got, n - got, offset + got);
+                if (r <= 0) break;
+                got += r;
+            }
+            buf.resize(got);
+        };
+        auto be32 = [&](const int64_t p)
+        {
+            const unsigned char *b = reinterpret_cast<const unsigned char *>(buf.data()) + p;
+            return (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) | (uint32_t(b[2]) << 8) | uint32_t(b[3]);
+        };
+        auto be64 = [&](const int64_t p)
+        {
+            return (uint64_t(be32(p)) << 32) | uint64_t(be32(p + 4));
+        };
+        // LIME headers start at 8-byte aligned file offsets; returns the file offsets of the
+        // headers of the given type in buf (read from file offset base)
+        auto findHeaders = [&](const int64_t base, const std::string &type)
+        {
+            std::vector<int64_t> found;
+            for (int64_t p = (8 - base % 8) % 8; p + hdrBytes <= static_cast<int64_t>(buf.size()); p += 8)
+            {
+                if ((be32(p) == limeMagic) && (std::strncmp(buf.data() + p + 16, type.c_str(), type.size() + 1) == 0))
+                {
+                    found.push_back(base + p);
+                }
+            }
+            return found;
+        };
+
+        // record 0: its grid-format header, then the end of its binary payload
+        readAt(0, window);
+        std::vector<int64_t> f0 = findHeaders(0, formatType);
+        std::vector<int64_t> b0 = findHeaders(0, "ildg-binary-data");
+        if (f0.empty() || b0.empty())
+        {
+            return false;
+        }
+        const int64_t format0 = f0[0];
+        const int64_t binPos0 = b0[0];
+        // the LIME data length is bytes 8-15 of the header (buf holds the file from offset 0 here)
+        const int64_t binEnd0 = binPos0 + hdrBytes + ((static_cast<int64_t>(be64(binPos0 + 8)) + 7)/8)*8;
+        int64_t target = format0;
+        if (k > 0)
+        {
+            // record 1 starts after record 0's binary payload and its two trailing records
+            readAt(binEnd0, window);
+            std::vector<int64_t> f1 = findHeaders(binEnd0, formatType);
+            if (f1.empty())
+            {
+                return false;
+            }
+            const int64_t stride    = f1[0] - format0;
+            const int64_t predicted = format0 + static_cast<int64_t>(k)*stride;
+            // the drift from the prediction grows along the file (up to ~65 kB seen at the end of
+            // a 5760-record file); widen the window once if needed. A +-1 MB window is much
+            // smaller than a record (~6.3 MB), so it holds at most one record start.
+            std::vector<int64_t> fk;
+            for (const int64_t halfWidth : {window, int64_t(1024*1024)})
+            {
+                const int64_t lo = std::max<int64_t>(0, predicted - halfWidth);
+                readAt(lo, 2*halfWidth);
+                fk = findHeaders(lo, formatType);
+                if (!fk.empty())
+                {
+                    break;
+                }
+            }
+            if (fk.empty())
+            {
+                return false;
+            }
+            target = fk[0];
+            for (auto p : fk)
+            {
+                if (std::abs(p - predicted) < std::abs(target - predicted))
+                {
+                    target = p;
+                }
+            }
+        }
+        if (fseeko(reader.File, static_cast<off_t>(target), SEEK_SET) != 0)
+        {
+            return false;
+        }
+        // a fresh LIME reader reads its first header at the current file position. The old reader
+        // is deliberately not destroyed (a small struct per jump): Grid's own close() does not
+        // destroy it either, and destroying it must not risk closing reader.File.
+        reader.LimeR = limeCreateReader(reader.File);
+
+        return true;
+    }
 private:
     static inline std::string vecFilename(const std::string stem, 
                                           const int traj, 

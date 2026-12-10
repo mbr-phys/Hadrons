@@ -392,9 +392,24 @@ void TUnsmearedMeson<FImpl>::execute(void)
             currentSourceOffset = 0;
         }
 
-        for (int i = 0; i < (sourceOffset - currentSourceOffset) * nDil; ++i)
+        // jump to the first record of this source instead of skipping record by record (six small
+        // reads per record); fall back to skipping if the record cannot be located
+        if (sourceOffset > currentSourceOffset)
         {
-            reader.skipScidacFieldRecord();
+            const uint64_t target = static_cast<uint64_t>(sourceOffset) * nDil;
+            if (DistillationVectorsIo::seekFieldRecord(reader, target))
+            {
+                LOG(Message) << "Positioned at field record " << target << " of " << filename << std::endl;
+            }
+            else
+            {
+                LOG(Warning) << "Could not locate field record " << target << " of " << filename
+                             << "; skipping records instead" << std::endl;
+                for (int i = 0; i < (sourceOffset - currentSourceOffset) * nDil; ++i)
+                {
+                    reader.skipScidacFieldRecord();
+                }
+            }
         }
 
         for (int id = 0; id < nDil; ++id)
